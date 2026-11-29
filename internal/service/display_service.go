@@ -54,20 +54,54 @@ type DisplayService struct {
 	mu     sync.Mutex
 	states map[uuid.UUID]*DisplayState
 	timers map[uuid.UUID]*time.Timer
+	// paymentTimeout: how long the payment screen (QR) stays without payment
+	paymentTimeout time.Duration
 }
 
 // NewDisplayService: newLEDDriver builds the driver for a lane's LED screen
 // (normally ledscreen.NewDriver); nil disables LED output.
 func NewDisplayService(hub *WebSocketHub, newLEDDriver func(addr string) ledscreen.Driver) *DisplayService {
 	d := &DisplayService{
-		hub:    hub,
-		states: map[uuid.UUID]*DisplayState{},
-		timers: map[uuid.UUID]*time.Timer{},
+		hub:            hub,
+		states:         map[uuid.UUID]*DisplayState{},
+		timers:         map[uuid.UUID]*time.Timer{},
+		paymentTimeout: 5 * time.Minute,
 	}
 	if newLEDDriver != nil {
 		d.led = newLEDSink(newLEDDriver)
 	}
 	return d
+}
+
+// SetPaymentTimeout sets how long an unpaid payment screen stays up.
+func (d *DisplayService) SetPaymentTimeout(t time.Duration) {
+	if t > 0 {
+		d.paymentTimeout = t
+	}
+}
+
+// ClearWaiting sends the lane back to the home screen if it is waiting for
+// the car in front of it (payment / no session / error): the car has left.
+// Returns whether the screen was cleared.
+func (d *DisplayService) ClearWaiting(cam *domain.Camera) bool {
+	if cam == nil {
+		return false
+	}
+	d.mu.Lock()
+	cur, ok := d.states[cam.ID]
+	waiting := ok && (cur.State == DisplayPaymentRequired || cur.State == DisplayNoSession || cur.State == DisplayError)
+	d.mu.Unlock()
+	if waiting {
+		d.Set(cam, DisplayState{State: DisplayIdle})
+	}
+	return waiting
+}
+
+func (d *DisplayService) idleAfter(state string) time.Duration {
+	if state == DisplayPaymentRequired {
+		return d.paymentTimeout
+	}
+	return idleAfter(state)
 }
 
 func idleAfter(state string) time.Duration {
@@ -77,7 +111,7 @@ func idleAfter(state string) time.Duration {
 	case DisplayNoSession, DisplayError:
 		return 45 * time.Second
 	case DisplayPaymentRequired:
-		return 20 * time.Minute // safety net; normally replaced by PAID
+		return 5 * time.Minute // see DisplayService.paymentTimeout
 	}
 	return 0
 }
@@ -100,7 +134,7 @@ func (d *DisplayService) Set(cam *domain.Camera, st DisplayState) {
 		t.Stop()
 		delete(d.timers, cam.ID)
 	}
-	if after := idleAfter(st.State); after > 0 {
+	if after := d.idleAfter(st.State); after > 0 {
 		camCopy := *cam
 		stamp := st.UpdatedAt
 		d.timers[cam.ID] = time.AfterFunc(after, func() {

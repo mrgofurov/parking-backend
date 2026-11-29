@@ -25,9 +25,18 @@ type Config struct {
 	AgentWindowsExe string
 
 	// Exit flow
-	ExitGraceMinutes    int // a session paid this recently opens the exit barrier without new charge
-	PaymentQRTTLMinutes int // how long a generated QR stays payable
-	PaymentPollSeconds  int // how often pending Munis payments are checked
+	ExitGraceMinutes int // a session paid this recently opens the exit barrier without new charge
+	// ReopenGuardSeconds: a camera that keeps seeing the same car (still at the
+	// gate, or just past it) must not reopen the barrier again and again. A
+	// re-read that changes nothing (already inside / already paid) opens the
+	// barrier only if the entry / exit happened longer ago than this.
+	ReopenGuardSeconds int
+	// DisplayPaymentSeconds: the exit monitor leaves the payment screen (QR)
+	// for the home screen after this long without payment. Normally it goes
+	// back sooner: capture-service reports when the car has left the camera.
+	DisplayPaymentSeconds int
+	PaymentQRTTLMinutes   int // how long a generated QR stays payable
+	PaymentPollSeconds    int // how often pending Munis payments are checked
 
 	// Munis (UzQR). Mode: "live" | "mock" | "off". Empty = live when configured, else off.
 	MunisMode        string
@@ -50,6 +59,12 @@ type Config struct {
 	// opens (e.g. https://parking.example.uz/pay). Click returns the driver to
 	// <PublicPayURL>/<camera code> after paying.
 	PublicPayURL string
+
+	// DemoPayBaseURL (MUNIS_MODE=mock only, for training): the mock QR on the
+	// gate monitor becomes <DemoPayBaseURL>/api/v1/demo-pay/<bill>. Scanning
+	// it with a phone on the same network "pays" the bill and the barrier
+	// opens. Empty = the old text-only mock QR.
+	DemoPayBaseURL string
 }
 
 func LoadConfig() *Config {
@@ -78,9 +93,11 @@ func LoadConfig() *Config {
 		ANPRWebhookToken: getEnv("ANPR_WEBHOOK_TOKEN", ""),
 		AgentWindowsExe:  getEnv("AGENT_WINDOWS_EXE", "dist/agent/parking-agent.exe"),
 
-		ExitGraceMinutes:    getEnvAsInt("EXIT_GRACE_MINUTES", 15),
-		PaymentQRTTLMinutes: getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
-		PaymentPollSeconds:  getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
+		ExitGraceMinutes:      getEnvAsInt("EXIT_GRACE_MINUTES", 15),
+		ReopenGuardSeconds:    getEnvAsInt("REOPEN_GUARD_SECONDS", 90),
+		DisplayPaymentSeconds: getEnvAsInt("DISPLAY_PAYMENT_SECONDS", 300),
+		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
+		PaymentPollSeconds:    getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
 
 		MunisMode:        getEnv("MUNIS_MODE", ""),
 		MunisApiURL:      getEnv("MUNIS_API_URL", ""),
@@ -96,7 +113,8 @@ func LoadConfig() *Config {
 		ClickMerchantUserID: getEnv("CLICK_MERCHANT_USER_ID", ""),
 		ClickSecretKey:      getEnv("CLICK_SECRET_KEY", ""),
 
-		PublicPayURL: getEnv("PUBLIC_PAY_URL", ""),
+		PublicPayURL:   getEnv("PUBLIC_PAY_URL", ""),
+		DemoPayBaseURL: getEnv("DEMO_PAY_BASE_URL", ""),
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/smart-parking/parking-backend/internal/config"
@@ -37,6 +38,7 @@ func main() {
 	barrierSvc := service.NewBarrierService(repos.Barrier, wsHub, agentHub)
 	tariffSvc := service.NewTariffService(repos.Tariff)
 	displaySvc := service.NewDisplayService(wsHub, ledscreen.NewDriver)
+	displaySvc.SetPaymentTimeout(time.Duration(cfg.DisplayPaymentSeconds) * time.Second)
 	sessionSvc := service.NewSessionService(repos, tariffSvc, barrierSvc, wsHub)
 	paymentSvc := service.NewPaymentService(repos, barrierSvc, displaySvc, wsHub)
 	qrSvc := service.NewQRPaymentService(cfg, repos, paymentSvc, displaySvc)

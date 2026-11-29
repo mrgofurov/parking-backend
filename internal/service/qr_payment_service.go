@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net/url"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ type QRPaymentService interface {
 	RequestForSession(session *domain.ParkingSession, cameraID *uuid.UUID) (*domain.PaymentRequest, error)
 	Check(id uuid.UUID) (*domain.PaymentRequest, error)
 	MockPay(id uuid.UUID) (*domain.PaymentRequest, error)
+	// DemoPay settles a MOCK request by its bill number (training QR scanned
+	// with a phone). Only in mock mode.
+	DemoPay(bill string) (*domain.PaymentRequest, error)
 	// CompleteExternal settles a request paid through another channel
 	// (Click). An EXPIRED request is still accepted: the money is real.
 	CompleteExternal(id uuid.UUID, paid float64, ref, operatorName string) (*domain.PaymentRequest, error)
@@ -55,9 +59,11 @@ type qrPaymentService struct {
 	display    *DisplayService
 	client     *munis.Client
 	mode       string
-	clickOn    bool // Click can pay requests, so they are needed even with Munis off
-	ttl        time.Duration
-	poll       time.Duration
+	// demoPayBase: mock mode training QR links here (cfg.DemoPayBaseURL)
+	demoPayBase string
+	clickOn     bool // Click can pay requests, so they are needed even with Munis off
+	ttl         time.Duration
+	poll        time.Duration
 }
 
 func NewQRPaymentService(cfg *config.Config, repos *repository.RepositoryContainer, paymentSvc PaymentService, display *DisplayService) QRPaymentService {
@@ -99,16 +105,20 @@ func NewQRPaymentService(cfg *config.Config, repos *repository.RepositoryContain
 	}
 	clickOn := ResolveClickMode(cfg) != ClickModeOff
 	log.Printf("[QRPay] Rejim: %s, Click: %v (summa qotirilish muddati %s, tekshiruv har %s)\n", mode, clickOn, ttl, poll)
+	if mode == QRModeMock && strings.TrimSpace(cfg.DemoPayBaseURL) != "" {
+		log.Printf("[QRPay] Sinov QR: telefon %s/api/v1/demo-pay/<bill> havolasini ochsa to'lov qabul qilinadi\n", strings.TrimRight(cfg.DemoPayBaseURL, "/"))
+	}
 
 	return &qrPaymentService{
-		repos:      repos,
-		paymentSvc: paymentSvc,
-		display:    display,
-		client:     client,
-		mode:       mode,
-		clickOn:    clickOn,
-		ttl:        ttl,
-		poll:       poll,
+		repos:       repos,
+		paymentSvc:  paymentSvc,
+		display:     display,
+		client:      client,
+		mode:        mode,
+		clickOn:     clickOn,
+		demoPayBase: strings.TrimRight(strings.TrimSpace(cfg.DemoPayBaseURL), "/"),
+		ttl:         ttl,
+		poll:        poll,
 	}
 }
 
@@ -171,6 +181,10 @@ func (s *qrPaymentService) RequestForSession(session *domain.ParkingSession, cam
 	case QRModeMock:
 		pr.Provider = ProviderMock
 		pr.QRPayload = fmt.Sprintf("MOCK-UZQR|bill=%s|amount=%.0f|plate=%s", pr.BillNumber, amount, session.PlateNumber)
+		if s.demoPayBase != "" {
+			// Training: a phone camera opens this link and the bill is paid.
+			pr.QRPayload = s.demoPayBase + "/api/v1/demo-pay/" + url.PathEscape(pr.BillNumber)
+		}
 	default:
 		pr.Provider = ProviderMunis
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -298,6 +312,20 @@ func (s *qrPaymentService) MockPay(id uuid.UUID) (*domain.PaymentRequest, error)
 		return nil, fmt.Errorf("so'rov holati: %s", pr.Status)
 	}
 	return s.complete(pr, pr.Amount, "MOCK:"+pr.BillNumber, "UzQR (sinov)")
+}
+
+func (s *qrPaymentService) DemoPay(bill string) (*domain.PaymentRequest, error) {
+	if s.mode != QRModeMock {
+		return nil, errors.New("sinov to'lovi faqat MUNIS_MODE=mock rejimida ishlaydi")
+	}
+	pr, err := s.repos.PaymentRequest.GetByBillNumber(bill)
+	if err != nil || pr == nil {
+		return nil, errors.New("to'lov so'rovi topilmadi")
+	}
+	if pr.Status == domain.PaymentRequestPaid {
+		return pr, nil // scanned twice
+	}
+	return s.MockPay(pr.ID)
 }
 
 func (s *qrPaymentService) CompleteExternal(id uuid.UUID, paid float64, ref, operatorName string) (*domain.PaymentRequest, error) {

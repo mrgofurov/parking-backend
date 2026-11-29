@@ -87,6 +87,7 @@ func SetupRoutes(
 	api.Post("/anpr/hikvision", h.ANPR.HikvisionEvent)
 	api.Post("/anpr/hikvision/:camera", h.ANPR.HikvisionEvent)
 	api.Get("/anpr/heartbeat", h.ANPR.Heartbeat)
+	api.Post("/anpr/lane-clear", h.ANPR.LaneClear)
 	api.Get("/anpr/capture-cameras", h.ANPR.ListCaptureCameras)
 
 	// Customer-facing lane display (gate monitor has no login)
@@ -99,6 +100,7 @@ func SetupRoutes(
 	api.Post("/click/prepare", h.Pay.ClickPrepare)
 	api.Post("/click/complete", h.Pay.ClickComplete)
 	api.Post("/click/mock-pay/:bill", h.Pay.ClickMockPay) // CLICK_MODE=mock only
+	api.Get("/demo-pay/:bill", h.Display.DemoPay)         // MUNIS_MODE=mock training QR
 
 	// Protected Endpoints
 	authMW := middleware.AuthMiddleware(cfg.JWTSecret)

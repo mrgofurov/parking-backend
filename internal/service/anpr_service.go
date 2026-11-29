@@ -53,6 +53,9 @@ type ANPRProcessResult struct {
 type ANPRService interface {
 	ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, error)
 	ResolveCamera(idOrCode string) (*domain.Camera, error)
+	// LaneClear: the camera sees no car any more; a payment / "no session"
+	// screen on its monitor goes back to the home screen.
+	LaneClear(idOrCode string) (bool, error)
 }
 
 type anprService struct {
@@ -96,6 +99,21 @@ func NewANPRService(
 
 const debounceWindow = 12 * time.Second
 
+func (s *anprService) LaneClear(idOrCode string) (bool, error) {
+	cam, err := s.ResolveCamera(idOrCode)
+	if err != nil {
+		return false, err
+	}
+	if s.display == nil {
+		return false, nil
+	}
+	cleared := s.display.ClearWaiting(cam)
+	if cleared {
+		log.Printf("[ANPR] %s: mashina ketdi, monitor bosh sahifaga qaytdi\n", cam.Code)
+	}
+	return cleared, nil
+}
+
 func (s *anprService) ResolveCamera(idOrCode string) (*domain.Camera, error) {
 	idOrCode = strings.TrimSpace(idOrCode)
 	if idOrCode == "" {
@@ -130,6 +148,15 @@ func (s *anprService) isDuplicate(key string, now time.Time) bool {
 		}
 	}
 	return false
+}
+
+// withinReopenGuard: t (an entry or exit) is so recent that a camera seeing
+// the car again is the same pass, not a new arrival.
+func (s *anprService) withinReopenGuard(t *time.Time) bool {
+	if t == nil || s.cfg.ReopenGuardSeconds <= 0 {
+		return false
+	}
+	return time.Since(*t) < time.Duration(s.cfg.ReopenGuardSeconds)*time.Second
 }
 
 func (s *anprService) lockPlate(plate string) func() {
@@ -293,6 +320,11 @@ func (s *anprService) handleEntry(
 	// keep the original session so the stay is still billed.
 	active, _ := s.repos.ParkingSession.FindActiveByPlate(plate)
 	if active != nil {
+		if s.withinReopenGuard(&active.EntryTime) {
+			// The same car seen again at the gate it just came through.
+			return &ANPRProcessResult{Session: active, Ignored: true,
+				Message: fmt.Sprintf("Avtomobil hozirgina kirgan (Sessiya: %s), shlagbaum qayta ochilmadi", active.SessionCode)}, nil
+		}
 		log.Printf("[ANPR] Warning: Vehicle %s is already inside parking (Session: %s)\n", plate, active.SessionCode)
 		opened, barrierErr := s.openLane(l, "Qayta kirish: "+plate)
 		s.display.Set(l.cam, DisplayState{State: DisplayWelcome, PlateNumber: plate, EntryTime: &active.EntryTime,
@@ -370,6 +402,11 @@ func (s *anprService) handleExit(
 		grace := time.Duration(s.cfg.ExitGraceMinutes) * time.Minute
 		if grace > 0 {
 			if recent, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-grace)); err == nil && recent != nil {
+				if s.withinReopenGuard(recent.ExitTime) {
+					// Seen again right after its exit / payment opened the barrier.
+					return &ANPRProcessResult{Session: recent, Ignored: true,
+						Message: "Avtomobil hozirgina chiqqan, shlagbaum qayta ochilmadi"}, nil
+				}
 				opened, barrierErr := s.openLane(l, "Oldindan to'langan: "+plate)
 				s.display.Set(l.cam, DisplayState{State: DisplayPaid, PlateNumber: plate, EntryTime: &recent.EntryTime,
 					ExitTime: recent.ExitTime, DurationMin: recent.DurationMin, Amount: recent.FinalFee,

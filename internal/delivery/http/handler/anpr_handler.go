@@ -176,6 +176,19 @@ func (h *ANPRHandler) SimulateEvent(c *fiber.Ctx) error {
 	return response.Success(c, res, res.Message)
 }
 
+// LaneClear: capture-service reports that a camera no longer sees a car
+// (?camera_id=<uuid|code>); an unpaid QR on that lane's monitor goes away.
+func (h *ANPRHandler) LaneClear(c *fiber.Ctx) error {
+	if !h.tokenOK(c) {
+		return response.Error(c, fiber.StatusUnauthorized, "ANPR token noto'g'ri")
+	}
+	cleared, err := h.anprSvc.LaneClear(c.Query("camera_id"))
+	if err != nil {
+		return response.Error(c, fiber.StatusNotFound, err.Error())
+	}
+	return response.Success(c, fiber.Map{"cleared": cleared}, "")
+}
+
 // Heartbeat lets edge devices report liveness: ?camera_id=<uuid|code>.
 func (h *ANPRHandler) Heartbeat(c *fiber.Ctx) error {
 	if key := c.Query("camera_id"); key != "" {

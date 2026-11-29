@@ -21,14 +21,20 @@ $Exe = Join-Path $Dst 'parking-agent.exe'
 $Env = Join-Path $Dst 'agent.env'
 $Log = Join-Path $env:ProgramData 'parking-agent\agent.log'
 
+# $Kind: Information | Warning | Error (names of MessageBoxIcon members)
 function Show-Result([string]$Text, [string]$Kind) {
-    $color = @{ Info = 'Green'; Warning = 'Yellow'; Error = 'Red' }[$Kind]
+    $color = @{ Information = 'Green'; Warning = 'Yellow'; Error = 'Red' }[$Kind]
     Write-Host ""
     Write-Host $Text -ForegroundColor $color
     if ($Gui) {
-        Add-Type -AssemblyName System.Windows.Forms
-        $icon = [System.Windows.Forms.MessageBoxIcon]::$Kind
-        [System.Windows.Forms.MessageBox]::Show($Text, 'Parking Agent', 'OK', $icon) | Out-Null
+        # A message box problem must never turn a finished install into an error.
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $icon = [System.Windows.Forms.MessageBoxIcon]$Kind
+            [System.Windows.Forms.MessageBox]::Show($Text, 'Parking Agent', [System.Windows.Forms.MessageBoxButtons]::OK, $icon) | Out-Null
+        } catch {
+            Write-Host "(Xabar oynasi ochilmadi: $($_.Exception.Message))"
+        }
     }
 }
 
@@ -100,7 +106,7 @@ try {
     }
     if ($ok) {
         Show-Result ("Tayyor! Agent o'rnatildi va backendga ulandi.`n`n" +
-            "Kompyuter qayta yoqilganda agent o'zi ishga tushadi. Admin panelda agent 'ONLAYN' bo'lib ko'rinadi.") 'Info'
+            "Kompyuter qayta yoqilganda agent o'zi ishga tushadi. Admin panelda agent 'ONLAYN' bo'lib ko'rinadi.") 'Information'
     } else {
         Show-Result ("Agent o'rnatildi va ishlayapti, lekin backendga hali ulanmadi.`n`n" +
             "Internetni tekshiring. Log: $Log") 'Warning'

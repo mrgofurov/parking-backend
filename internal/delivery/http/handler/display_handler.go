@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"fmt"
+	"html"
+
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
 	"github.com/smart-parking/parking-backend/internal/domain"
@@ -95,6 +98,26 @@ func (h *DisplayHandler) MockPayPaymentRequest(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusBadRequest, err.Error())
 	}
 	return response.Success(c, pr, "Sinov to'lovi qabul qilindi")
+}
+
+// DemoPay is what the training QR (MUNIS_MODE=mock + DEMO_PAY_BASE_URL)
+// opens on a phone: the bill is "paid" and the exit barrier opens. Public,
+// but works only in mock mode and needs the bill number from the QR.
+func (h *DisplayHandler) DemoPay(c *fiber.Ctx) error {
+	pr, err := h.qrSvc.DemoPay(c.Params("bill"))
+	c.Set(fiber.HeaderContentType, fiber.MIMETextHTMLCharsetUTF8)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString(demoPage("To'lov amalga oshmadi", html.EscapeString(err.Error()), "#d93025"))
+	}
+	return c.SendString(demoPage("To'lov qabul qilindi ✅",
+		fmt.Sprintf("%s — %.0f so'm (sinov to'lovi). Shlagbaum ochilmoqda.", html.EscapeString(pr.PlateNumber), pr.Amount), "#188038"))
+}
+
+func demoPage(title, text, color string) string {
+	return `<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+		`<title>` + title + `</title></head><body style="font-family:system-ui,sans-serif;display:flex;min-height:90vh;align-items:center;justify-content:center;text-align:center;padding:24px">` +
+		`<div><h1 style="color:` + color + `;font-size:28px">` + title + `</h1><p style="font-size:20px">` + text + `</p>` +
+		`<p style="color:#888;font-size:14px">Smart Parking — o'quv rejimi (MUNIS_MODE=mock)</p></div></body></html>`
 }
 
 func (h *DisplayHandler) CancelPaymentRequest(c *fiber.Ctx) error {
