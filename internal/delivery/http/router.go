@@ -57,8 +57,8 @@ func SetupRoutes(
 		Client:  handler.NewClientHandler(repos.Client),
 		Tariff:  handler.NewTariffHandler(services.Tariff),
 		Payment: handler.NewPaymentHandler(services.Payment),
-		Barrier: handler.NewBarrierHandler(services.Barrier),
-		Camera:  handler.NewCameraHandler(repos.Camera, repos.Branch),
+		Barrier: handler.NewBarrierHandler(services.Barrier, services.Devices),
+		Camera:  handler.NewCameraHandler(repos.Camera, repos.Branch, services.Devices),
 		Report:  handler.NewReportHandler(services.Report, repos.Branch),
 		Display: handler.NewDisplayHandler(services.ANPR, services.Display, services.QRPayment, repos.Camera, repos.Branch),
 		Pay: handler.NewPayHandler(cfg, services.ANPR, services.Display, services.Click,
@@ -169,6 +169,9 @@ func SetupRoutes(
 	protected.Post("/agents/:id/windows-installer", adminMW, h.Agent.WindowsInstaller)
 	protected.Delete("/agents/:id", adminMW, h.Agent.DeleteAgent)
 
+	// Online / offline of every camera and barrier (polled by the panel)
+	protected.Get("/devices/status", h.Camera.DeviceStatus)
+
 	// Cameras
 	protected.Get("/cameras", h.Camera.ListCameras)
 	protected.Post("/cameras", adminMW, h.Camera.CreateCamera)
@@ -204,4 +207,5 @@ type Services struct {
 	QRPayment service.QRPaymentService
 	Click     service.ClickService
 	Agents    *service.AgentHub
+	Devices   *service.DeviceMonitor
 }

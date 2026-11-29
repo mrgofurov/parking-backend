@@ -124,8 +124,10 @@ type Camera struct {
 	DisplayRows   int          `gorm:"default:4" json:"display_rows"`
 	Status        CameraStatus `gorm:"default:'ONLINE'" json:"status"`
 	LastHeartbeat time.Time    `json:"last_heartbeat"`
-	CreatedAt     time.Time    `json:"created_at"`
-	UpdatedAt     time.Time    `json:"updated_at"`
+	// Health: the device monitor's last connectivity check (not stored).
+	Health    *DeviceHealth `gorm:"-" json:"health,omitempty"`
+	CreatedAt time.Time     `json:"created_at"`
+	UpdatedAt time.Time     `json:"updated_at"`
 }
 
 func (c *Camera) AfterFind(_ *gorm.DB) error {
@@ -194,8 +196,30 @@ type Barrier struct {
 	// the device itself, e.g. when it runs on a cloud server).
 	AgentID         *uuid.UUID `gorm:"type:uuid;index" json:"agent_id"`
 	LastTriggeredAt *time.Time `json:"last_triggered_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	// Health: the device monitor's last connectivity check (not stored).
+	Health    *DeviceHealth `gorm:"-" json:"health,omitempty"`
+	CreatedAt time.Time     `json:"created_at"`
+	UpdatedAt time.Time     `json:"updated_at"`
+}
+
+// Device connectivity states reported by the device monitor.
+const (
+	DeviceOnline        = "ONLINE"
+	DeviceOffline       = "OFFLINE"
+	DeviceSoftware      = "SOFTWARE"       // barrier with control type NONE: nothing to reach
+	DeviceNotConfigured = "NOT_CONFIGURED" // no address to check
+)
+
+// DeviceHealth is the last connectivity check of a camera or barrier.
+type DeviceHealth struct {
+	Status    string    `json:"status"`
+	Online    bool      `json:"online"`
+	Message   string    `json:"message"`
+	PingMS    int64     `json:"ping_ms"`
+	ViaAgent  bool      `json:"via_agent"`
+	CheckedAt time.Time `json:"checked_at"`
+	// Since: when Status last changed.
+	Since time.Time `json:"since"`
 }
 
 // Agent is a device-agent installed on a parking's local network. It keeps

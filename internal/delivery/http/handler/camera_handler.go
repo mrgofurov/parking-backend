@@ -15,27 +15,41 @@ import (
 type CameraHandler struct {
 	repo       repository.CameraRepository
 	branchRepo repository.BranchRepository
+	devices    *service.DeviceMonitor
 }
 
-func NewCameraHandler(repo repository.CameraRepository, branchRepo repository.BranchRepository) *CameraHandler {
-	return &CameraHandler{repo: repo, branchRepo: branchRepo}
+func NewCameraHandler(repo repository.CameraRepository, branchRepo repository.BranchRepository, devices *service.DeviceMonitor) *CameraHandler {
+	return &CameraHandler{repo: repo, branchRepo: branchRepo, devices: devices}
 }
 
 func (h *CameraHandler) ListCameras(c *fiber.Ctx) error {
-	branchID := parseBranchIDFromCtx(c)
-	if branchID != nil {
-		cameras, err := h.repo.ListByBranch(*branchID)
-		if err != nil {
-			return response.Error(c, fiber.StatusInternalServerError, err.Error())
-		}
-		return response.Success(c, cameras)
+	var (
+		cameras []domain.Camera
+		err     error
+	)
+	if branchID := parseBranchIDFromCtx(c); branchID != nil {
+		cameras, err = h.repo.ListByBranch(*branchID)
+	} else {
+		cameras, err = h.repo.List()
 	}
-
-	cameras, err := h.repo.List()
 	if err != nil {
 		return response.Error(c, fiber.StatusInternalServerError, err.Error())
 	}
+	if h.devices != nil {
+		h.devices.FillCameras(cameras)
+	}
 	return response.Success(c, cameras)
+}
+
+// DeviceStatus returns the last online / offline check of every camera and
+// barrier, keyed by id. Cheap: it reads the monitor's memory only.
+func (h *CameraHandler) DeviceStatus(c *fiber.Ctx) error {
+	cameras := map[uuid.UUID]domain.DeviceHealth{}
+	barriers := map[uuid.UUID]domain.DeviceHealth{}
+	if h.devices != nil {
+		cameras, barriers = h.devices.Snapshot()
+	}
+	return response.Success(c, fiber.Map{"cameras": cameras, "barriers": barriers})
 }
 
 type CameraDTO struct {
@@ -128,10 +142,10 @@ func (h *CameraHandler) CreateCamera(c *fiber.Ctx) error {
 		MinConfidence: dto.MinConfidence,
 		DisplayIP:     strings.TrimSpace(dto.DisplayIP),
 		DisplayRows:   service.NormalizeLEDRows(dto.DisplayRows),
-		Status:        domain.CameraStatusOnline,
-		LastHeartbeat: time.Now(),
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
+		// unknown until the device monitor checks it
+		Status:    domain.CameraStatusOffline,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
 	}
 
 	if err := h.repo.Create(cam); err != nil {
@@ -147,11 +161,17 @@ func (h *CameraHandler) PingCamera(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusBadRequest, "Yaroqsiz ID")
 	}
 
-	if err := h.repo.UpdateHeartbeat(id); err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, err.Error())
+	if h.devices == nil {
+		return response.Error(c, fiber.StatusServiceUnavailable, "Qurilma monitori ishlamayapti")
 	}
-
-	return response.Success(c, fiber.Map{"status": "ONLINE", "ping_ms": 12}, "Kamera aloqasi faol")
+	health, err := h.devices.CheckCamera(id)
+	if err != nil {
+		return response.Error(c, fiber.StatusNotFound, "Kamera topilmadi")
+	}
+	return response.Success(c, fiber.Map{
+		"status": health.Status, "ping_ms": health.PingMS, "is_alive": health.Online,
+		"via_agent": health.ViaAgent, "message": health.Message,
+	}, health.Message)
 }
 
 func (h *CameraHandler) UpdateCamera(c *fiber.Ctx) error {

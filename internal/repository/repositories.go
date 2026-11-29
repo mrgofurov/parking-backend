@@ -152,6 +152,8 @@ type CameraRepository interface {
 	GetByCode(code string) (*domain.Camera, error)
 	GetByIP(ip string) (*domain.Camera, error)
 	UpdateHeartbeat(id uuid.UUID) error
+	// SetStatus records the device monitor's verdict (ONLINE / OFFLINE).
+	SetStatus(id uuid.UUID, status domain.CameraStatus) error
 	Delete(id uuid.UUID) error
 }
 
@@ -212,6 +214,10 @@ func (r *cameraRepo) UpdateHeartbeat(id uuid.UUID) error {
 		"status":         domain.CameraStatusOnline,
 		"last_heartbeat": time.Now(),
 	}).Error
+}
+
+func (r *cameraRepo) SetStatus(id uuid.UUID, status domain.CameraStatus) error {
+	return r.db.Model(&domain.Camera{}).Where("id = ?", id).Update("status", status).Error
 }
 
 func (r *cameraRepo) Delete(id uuid.UUID) error {

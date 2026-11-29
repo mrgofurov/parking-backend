@@ -75,9 +75,9 @@ func TestSeedSyncsExistingDatabase(t *testing.T) {
 		db.Create(&domain.User{ID: uuid.New(), Username: username, Password: h, Role: role,
 			Active: true, CreatedAt: time.Now(), UpdatedAt: time.Now()})
 	}
-	add("admin", "admin123", domain.RoleAdmin)          // legacy default, untouched password
+	add("admin", "admin123", domain.RoleAdmin)           // legacy default, untouched password
 	add("operator", "changed-pass", domain.RoleOperator) // legacy default, password changed
-	add("old-root", "x-pass-123", domain.RoleSuperAdmin)  // previous superadmin
+	add("old-root", "x-pass-123", domain.RoleSuperAdmin) // previous superadmin
 	db.Model(&domain.User{}).Where("username = ?", "root").Update("active", false)
 
 	// Restart with a new .env password.

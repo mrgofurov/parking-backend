@@ -9,16 +9,20 @@ import (
 
 type BarrierHandler struct {
 	barrierSvc service.BarrierService
+	devices    *service.DeviceMonitor
 }
 
-func NewBarrierHandler(barrierSvc service.BarrierService) *BarrierHandler {
-	return &BarrierHandler{barrierSvc: barrierSvc}
+func NewBarrierHandler(barrierSvc service.BarrierService, devices *service.DeviceMonitor) *BarrierHandler {
+	return &BarrierHandler{barrierSvc: barrierSvc, devices: devices}
 }
 
 func (h *BarrierHandler) ListBarriers(c *fiber.Ctx) error {
 	barriers, err := h.barrierSvc.ListBarriers()
 	if err != nil {
 		return response.Error(c, fiber.StatusInternalServerError, err.Error())
+	}
+	if h.devices != nil {
+		h.devices.FillBarriers(barriers)
 	}
 	return response.Success(c, barriers)
 }

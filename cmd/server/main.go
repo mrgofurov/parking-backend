@@ -49,6 +49,11 @@ func main() {
 	// Background watcher for Munis QR payments and payment request expiry
 	go qrSvc.Run(context.Background())
 
+	// Camera / barrier online-offline checks
+	deviceMon := service.NewDeviceMonitor(repos.Camera, repos.Barrier, agentHub,
+		time.Duration(cfg.DeviceCheckSeconds)*time.Second)
+	go deviceMon.Run(context.Background())
+
 	services := &httpdelivery.Services{
 		Hub:       wsHub,
 		Barrier:   barrierSvc,
@@ -61,6 +66,7 @@ func main() {
 		QRPayment: qrSvc,
 		Click:     clickSvc,
 		Agents:    agentHub,
+		Devices:   deviceMon,
 	}
 
 	// 5. Fiber App & Routes

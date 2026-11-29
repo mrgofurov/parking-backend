@@ -43,8 +43,11 @@ type Config struct {
 	// for the home screen after this long without payment. Normally it goes
 	// back sooner: capture-service reports when the car has left the camera.
 	DisplayPaymentSeconds int
-	PaymentQRTTLMinutes   int // how long a generated QR stays payable
-	PaymentPollSeconds    int // how often pending Munis payments are checked
+	// DeviceCheckSeconds: how often cameras and barriers are checked for
+	// online / offline.
+	DeviceCheckSeconds  int
+	PaymentQRTTLMinutes int // how long a generated QR stays payable
+	PaymentPollSeconds  int // how often pending Munis payments are checked
 
 	// Munis (UzQR). Mode: "live" | "mock" | "off". Empty = live when configured, else off.
 	MunisMode        string
@@ -108,6 +111,7 @@ func LoadConfig() *Config {
 		ExitGraceMinutes:      getEnvAsInt("EXIT_GRACE_MINUTES", 15),
 		ReopenGuardSeconds:    getEnvAsInt("REOPEN_GUARD_SECONDS", 90),
 		DisplayPaymentSeconds: getEnvAsInt("DISPLAY_PAYMENT_SECONDS", 300),
+		DeviceCheckSeconds:    getEnvAsInt("DEVICE_CHECK_SECONDS", 30),
 		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
 		PaymentPollSeconds:    getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
 

@@ -137,30 +137,28 @@ func seedDefaultData(db *gorm.DB, cfg *config.Config) {
 	db.Model(&domain.Camera{}).Count(&cameraCount)
 	if cameraCount == 0 {
 		camEntry := domain.Camera{
-			ID:            uuid.New(),
-			Name:          "Kirish ANPR Kamera (Yo'lak 1)",
-			BranchID:      branch.ID,
-			Direction:     domain.DirectionEntry,
-			Code:          "cam-entry",
-			Source:        domain.CameraSourceHikvision,
-			IPAddress:     "192.168.1.101",
-			Status:        domain.CameraStatusOnline,
-			LastHeartbeat: time.Now(),
-			CreatedAt:     time.Now(),
-			UpdatedAt:     time.Now(),
+			ID:        uuid.New(),
+			Name:      "Kirish ANPR Kamera (Yo'lak 1)",
+			BranchID:  branch.ID,
+			Direction: domain.DirectionEntry,
+			Code:      "cam-entry",
+			Source:    domain.CameraSourceHikvision,
+			IPAddress: "192.168.1.101",
+			Status:    domain.CameraStatusOffline, // until the device monitor checks it
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
 		}
 		camExit := domain.Camera{
-			ID:            uuid.New(),
-			Name:          "Chiqish ANPR Kamera (Yo'lak 2)",
-			BranchID:      branch.ID,
-			Direction:     domain.DirectionExit,
-			Code:          "cam-exit",
-			Source:        domain.CameraSourceHikvision,
-			IPAddress:     "192.168.1.102",
-			Status:        domain.CameraStatusOnline,
-			LastHeartbeat: time.Now(),
-			CreatedAt:     time.Now(),
-			UpdatedAt:     time.Now(),
+			ID:        uuid.New(),
+			Name:      "Chiqish ANPR Kamera (Yo'lak 2)",
+			BranchID:  branch.ID,
+			Direction: domain.DirectionExit,
+			Code:      "cam-exit",
+			Source:    domain.CameraSourceHikvision,
+			IPAddress: "192.168.1.102",
+			Status:    domain.CameraStatusOffline, // until the device monitor checks it
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
 		}
 		db.Create(&camEntry)
 		db.Create(&camExit)
