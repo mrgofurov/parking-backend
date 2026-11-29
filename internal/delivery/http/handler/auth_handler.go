@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -33,7 +34,7 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusBadRequest, "Ma'lumotlar formati noto'g'ri")
 	}
 
-	user, err := h.repo.GetByUsername(req.Username)
+	user, err := h.repo.GetByUsername(strings.TrimSpace(req.Username))
 	if err != nil || !user.Active {
 		return response.Error(c, fiber.StatusUnauthorized, "Login yoki parol noto'g'ri")
 	}
@@ -89,6 +90,29 @@ func (h *AuthHandler) ListUsers(c *fiber.Ctx) error {
 	return response.Success(c, users)
 }
 
+const minPasswordLen = 6
+
+// actor returns the logged-in user's id and role (set by AuthMiddleware).
+func actor(c *fiber.Ctx) (uuid.UUID, domain.UserRole) {
+	id, _ := c.Locals("user_id").(uuid.UUID)
+	role, _ := c.Locals("role").(domain.UserRole)
+	return id, role
+}
+
+// manageDenied explains why role may not manage target (empty = allowed).
+func manageDenied(role, target domain.UserRole) string {
+	if target == domain.RoleSuperAdmin {
+		return "Superadmin faqat .env fayli orqali boshqariladi"
+	}
+	if !role.CanManage(target) {
+		if role == domain.RoleAdmin {
+			return "Administrator faqat operatorlarni boshqara oladi"
+		}
+		return "Ushbu amalni bajarish uchun huquqingiz yetarli emas"
+	}
+	return ""
+}
+
 type CreateUserRequest struct {
 	Username string          `json:"username"`
 	Password string          `json:"password"`
@@ -103,8 +127,25 @@ func (h *AuthHandler) CreateUser(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusBadRequest, "Ma'lumotlar formati noto'g'ri")
 	}
 
+	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" || req.Password == "" {
 		return response.Error(c, fiber.StatusBadRequest, "Username va parol kiritilishi shart")
+	}
+	if strings.ContainsAny(req.Username, " \t") {
+		return response.Error(c, fiber.StatusBadRequest, "Username'da bo'sh joy bo'lmasligi kerak")
+	}
+	if len(req.Password) < minPasswordLen {
+		return response.Error(c, fiber.StatusBadRequest, "Parol kamida 6 ta belgidan iborat bo'lishi kerak")
+	}
+	if req.Role == "" {
+		req.Role = domain.RoleOperator
+	}
+	if !req.Role.Valid() {
+		return response.Error(c, fiber.StatusBadRequest, "Noma'lum rol")
+	}
+	_, actorRole := actor(c)
+	if msg := manageDenied(actorRole, req.Role); msg != "" {
+		return response.Error(c, fiber.StatusForbidden, msg)
 	}
 
 	hashed, err := password.HashPassword(req.Password)
@@ -116,7 +157,7 @@ func (h *AuthHandler) CreateUser(c *fiber.Ctx) error {
 		ID:        uuid.New(),
 		Username:  req.Username,
 		Password:  hashed,
-		FullName:  req.FullName,
+		FullName:  strings.TrimSpace(req.FullName),
 		Role:      req.Role,
 		BranchID:  req.BranchID,
 		Active:    true,
@@ -156,11 +197,38 @@ func (h *AuthHandler) UpdateUser(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusBadRequest, "Ma'lumotlar formati noto'g'ri")
 	}
 
-	if req.FullName != "" {
-		user.FullName = req.FullName
+	actorID, actorRole := actor(c)
+	self := actorID == user.ID
+	if user.Role == domain.RoleSuperAdmin {
+		return response.Error(c, fiber.StatusForbidden, "Superadmin faqat .env fayli orqali boshqariladi")
 	}
-	if req.Role != "" {
+	if self {
+		// An admin may edit their own name, branch and password, but not
+		// promote, demote or block themselves.
+		if req.Role != "" && req.Role != user.Role {
+			return response.Error(c, fiber.StatusBadRequest, "O'z rolingizni o'zgartira olmaysiz")
+		}
+		if req.Active != nil && !*req.Active {
+			return response.Error(c, fiber.StatusBadRequest, "O'zingizni bloklay olmaysiz")
+		}
+	} else if msg := manageDenied(actorRole, user.Role); msg != "" {
+		return response.Error(c, fiber.StatusForbidden, msg)
+	}
+	if req.Role != "" && req.Role != user.Role {
+		if !req.Role.Valid() {
+			return response.Error(c, fiber.StatusBadRequest, "Noma'lum rol")
+		}
+		if msg := manageDenied(actorRole, req.Role); msg != "" {
+			return response.Error(c, fiber.StatusForbidden, msg)
+		}
 		user.Role = req.Role
+	}
+	if req.Password != "" && len(req.Password) < minPasswordLen {
+		return response.Error(c, fiber.StatusBadRequest, "Parol kamida 6 ta belgidan iborat bo'lishi kerak")
+	}
+
+	if name := strings.TrimSpace(req.FullName); name != "" {
+		user.FullName = name
 	}
 	// branch_id explicitly set (even to nil to unassign)
 	user.BranchID = req.BranchID
@@ -189,6 +257,18 @@ func (h *AuthHandler) DeleteUser(c *fiber.Ctx) error {
 	id, err := uuid.Parse(idStr)
 	if err != nil {
 		return response.Error(c, fiber.StatusBadRequest, "Yaroqsiz ID")
+	}
+
+	user, err := h.repo.GetByID(id)
+	if err != nil {
+		return response.Error(c, fiber.StatusNotFound, "Foydalanuvchi topilmadi")
+	}
+	actorID, actorRole := actor(c)
+	if actorID == user.ID {
+		return response.Error(c, fiber.StatusBadRequest, "O'zingizni o'chira olmaysiz")
+	}
+	if msg := manageDenied(actorRole, user.Role); msg != "" {
+		return response.Error(c, fiber.StatusForbidden, msg)
 	}
 
 	if err := h.repo.Delete(id); err != nil {

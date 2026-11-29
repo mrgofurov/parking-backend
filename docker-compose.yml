@@ -16,6 +16,9 @@ services:
       UPLOAD_DIR: "./uploads"
       FRONTEND_URL: "http://localhost:5173"
       DEFAULT_BRANCH: "Markaziy Filial"
+      # Login / parol yonidagi .env faylidan olinadi
+      SUPERADMIN_USERNAME: ${SUPERADMIN_USERNAME:-superadmin}
+      SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD:?SUPERADMIN_PASSWORD .env faylida kiritilmagan}
     networks:
       - delivery-network
     volumes:

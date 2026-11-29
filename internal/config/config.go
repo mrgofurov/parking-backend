@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
@@ -15,6 +16,13 @@ type Config struct {
 	UploadDir     string
 	FrontendURL   string
 	DefaultBranch string
+
+	// The single SUPERADMIN account, created / kept in sync on every start.
+	// .env is its source of truth: changing the password here and restarting
+	// changes the login password.
+	SuperAdminUsername string
+	SuperAdminPassword string
+	SuperAdminFullName string
 
 	// ANPR webhook protection (optional). When set, cameras / capture service
 	// must send it as ?token=… or X-ANPR-Token header.
@@ -89,6 +97,10 @@ func LoadConfig() *Config {
 		UploadDir:     uploadDir,
 		FrontendURL:   frontendURL,
 		DefaultBranch: defaultBranch,
+
+		SuperAdminUsername: strings.TrimSpace(getEnv("SUPERADMIN_USERNAME", "")),
+		SuperAdminPassword: getEnv("SUPERADMIN_PASSWORD", ""),
+		SuperAdminFullName: getEnv("SUPERADMIN_FULL_NAME", "Super Administrator"),
 
 		ANPRWebhookToken: getEnv("ANPR_WEBHOOK_TOKEN", ""),
 		AgentWindowsExe:  getEnv("AGENT_WINDOWS_EXE", "dist/agent/parking-agent.exe"),

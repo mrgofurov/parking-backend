@@ -16,8 +16,7 @@ Tijorat darajasidagi Smart Parking tizimi uchun yuqori unumdorlikka ega Go (Fibe
 
 ## Boshlang'ich Ma'lumotlar (Seed Data)
 Tizim birinchi marta ishga tushganida quyidagi ma'lumotlar avtomatik yaratiladi:
-* **Admin Login**: `admin` / Parol: `admin123`
-* **Operator Login**: `operator` / Parol: `operator123`
+* **Superadmin**: login va parol `.env` dagi `SUPERADMIN_USERNAME` / `SUPERADMIN_PASSWORD` dan olinadi (kodda tayyor login yo'q). Administrator va operatorlarni superadmin panelda qo'shadi.
 * **Standart Tarif**: 15 daqiqa bepul, soatiga 5 000 so'm, kunlik maksimal chegara 60 000 so'm
 * **Demo VIP mijozlar**:
   * `01A777AA`: 100% Bepul (Direktor)

@@ -12,10 +12,37 @@ import (
 
 type UserRole string
 
+// Roles, highest first. The single SUPERADMIN account comes from .env
+// (SUPERADMIN_USERNAME / SUPERADMIN_PASSWORD) and cannot be created, edited
+// or deleted through the API. SUPERADMIN manages admins and operators; ADMIN
+// manages operators only; OPERATOR manages no users.
 const (
-	RoleAdmin    UserRole = "ADMIN"
-	RoleOperator UserRole = "OPERATOR"
+	RoleSuperAdmin UserRole = "SUPERADMIN"
+	RoleAdmin      UserRole = "ADMIN"
+	RoleOperator   UserRole = "OPERATOR"
 )
+
+// Valid reports whether r is a known role.
+func (r UserRole) Valid() bool {
+	return r == RoleSuperAdmin || r == RoleAdmin || r == RoleOperator
+}
+
+// IsAdmin reports whether r has administrator rights (SUPERADMIN or ADMIN).
+func (r UserRole) IsAdmin() bool {
+	return r == RoleSuperAdmin || r == RoleAdmin
+}
+
+// CanManage reports whether a user with role r may create, edit or delete a
+// user with role target (and assign target to someone).
+func (r UserRole) CanManage(target UserRole) bool {
+	switch r {
+	case RoleSuperAdmin:
+		return target == RoleAdmin || target == RoleOperator
+	case RoleAdmin:
+		return target == RoleOperator
+	}
+	return false
+}
 
 type User struct {
 	ID        uuid.UUID  `gorm:"type:uuid;primaryKey" json:"id"`

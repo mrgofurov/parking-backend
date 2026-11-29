@@ -109,7 +109,7 @@ jobs:
           if [ ! -f .env ]; then
             cp deploy/production.env.example .env
             chmod 600 .env
-            echo "::error::$PWD/.env yo'q edi, namunadan yaratildi. Serverda POSTGRES_PASSWORD va JWT_SECRET ni to'ldirib, workflow'ni qayta ishga tushiring."
+            echo "::error::$PWD/.env yo'q edi, namunadan yaratildi. Serverda POSTGRES_PASSWORD, JWT_SECRET va SUPERADMIN_PASSWORD ni to'ldirib, workflow'ni qayta ishga tushiring."
             exit 1
           fi
 

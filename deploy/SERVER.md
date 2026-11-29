@@ -56,7 +56,7 @@ cat deploy_key.pub >> ~/.ssh/authorized_keys
 1. **parking-backend:** workflow'ni ishga tushiring. Birinchi marta u `.env` topmaydi, namunadan (`deploy/production.env.example`) yaratadi va xato bilan to'xtaydi. Serverda faylni to'ldiring:
    ```bash
    cd /var/www/smart-parking/parking-backend
-   nano .env      # POSTGRES_PASSWORD va JWT_SECRET: openssl rand -hex 24 / openssl rand -hex 32
+   nano .env      # POSTGRES_PASSWORD, JWT_SECRET, SUPERADMIN_PASSWORD: openssl rand -hex 24 / openssl rand -hex 32 / openssl rand -hex 12
    ```
    Keyin workflow'ni qayta ishga tushiring. PostgreSQL va backend ko'tariladi, jadvallar o'zi yaratiladi.
 2. **parking-admin:** workflow'ni ishga tushiring.
@@ -64,7 +64,9 @@ cat deploy_key.pub >> ~/.ssh/authorized_keys
 
 4. **HTTPS (bir marta, 3-qadamdan keyin yoki oldin):** quyidagi "Domenlar va HTTPS" bo'limiga qarang. Shundan keyin panel `https://adminpark.duckdns.org` manzilida ochiladi.
 
-**Birinchi kirishdan keyin darhol** `admin` / `admin123` va `operator` / `operator123` parollarini almashtiring. Backend bu foydalanuvchilarni bo'sh bazada avtomatik yaratadi.
+Panelga `.env` dagi `SUPERADMIN_USERNAME` / `SUPERADMIN_PASSWORD` bilan kiring. Kodda tayyor login yo'q: boshqa administrator va operatorlarni superadmin "Tizim Sozlamalari" bo'limida qo'shadi (administrator faqat operator qo'sha oladi). Superadmin parolini almashtirish uchun `.env` ni o'zgartirib, backend'ni qayta ishga tushiring.
+
+Eski bazada `admin` / `admin123` yoki `operator` / `operator123` hali standart parol bilan qolgan bo'lsa, backend ularni ishga tushganda bloklaydi.
 
 ## Capture-service qayerda ishlashi kerak
 

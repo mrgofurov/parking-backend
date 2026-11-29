@@ -8,7 +8,6 @@ import (
 	"github.com/smart-parking/parking-backend/internal/config"
 	"github.com/smart-parking/parking-backend/internal/delivery/http/handler"
 	"github.com/smart-parking/parking-backend/internal/delivery/http/middleware"
-	"github.com/smart-parking/parking-backend/internal/domain"
 	"github.com/smart-parking/parking-backend/internal/repository"
 	"github.com/smart-parking/parking-backend/internal/service"
 )
@@ -103,7 +102,7 @@ func SetupRoutes(
 	api.Get("/demo-pay/:bill", h.Display.DemoPay)         // MUNIS_MODE=mock training QR
 
 	// Protected Endpoints
-	authMW := middleware.AuthMiddleware(cfg.JWTSecret)
+	authMW := middleware.AuthMiddleware(cfg.JWTSecret, repos.User)
 	protected := api.Group("", authMW)
 
 	// Auth me
@@ -118,8 +117,9 @@ func SetupRoutes(
 	protected.Post("/payment-requests/:id/mock-pay", h.Display.MockPayPaymentRequest)
 	protected.Post("/payment-requests/:id/cancel", h.Display.CancelPaymentRequest)
 
-	// Users (Admin only)
-	adminMW := middleware.RequireRole(domain.RoleAdmin)
+	// Users: SUPERADMIN manages admins + operators, ADMIN manages operators
+	// (enforced in the handler)
+	adminMW := middleware.RequireAdmin()
 	protected.Get("/users", adminMW, h.Auth.ListUsers)
 	protected.Post("/users", adminMW, h.Auth.CreateUser)
 	protected.Put("/users/:id", adminMW, h.Auth.UpdateUser)

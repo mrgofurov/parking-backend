@@ -36,6 +36,8 @@ services:
       DB_DRIVER: postgres
       DB_SOURCE: postgres://${POSTGRES_USER:-parking}:${POSTGRES_PASSWORD}@parking_db:5432/${POSTGRES_DB:-parking_db}?sslmode=disable
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET .env faylida kiritilmagan}
+      SUPERADMIN_USERNAME: ${SUPERADMIN_USERNAME:?SUPERADMIN_USERNAME .env faylida kiritilmagan}
+      SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD:?SUPERADMIN_PASSWORD .env faylida kiritilmagan}
       UPLOAD_DIR: ./uploads
       TZ: ${TZ:-Asia/Tashkent}
     depends_on:

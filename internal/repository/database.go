@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"log"
 	"time"
 
@@ -126,39 +127,10 @@ func seedDefaultData(db *gorm.DB, cfg *config.Config) {
 		log.Println("[Database] Seeded default tariff:", tariff.Name)
 	}
 
-	// 3. Admin & Operator Users
-	var userCount int64
-	db.Model(&domain.User{}).Count(&userCount)
-	if userCount == 0 {
-		hashedAdminPass, _ := password.HashPassword("admin123")
-		admin := domain.User{
-			ID:        uuid.New(),
-			Username:  "admin",
-			Password:  hashedAdminPass,
-			FullName:  "Tizim Administratori",
-			Role:      domain.RoleAdmin,
-			BranchID:  &branch.ID,
-			Active:    true,
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
-		db.Create(&admin)
-
-		hashedOpPass, _ := password.HashPassword("operator123")
-		operator := domain.User{
-			ID:        uuid.New(),
-			Username:  "operator",
-			Password:  hashedOpPass,
-			FullName:  "Asosiy Operator",
-			Role:      domain.RoleOperator,
-			BranchID:  &branch.ID,
-			Active:    true,
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
-		db.Create(&operator)
-		log.Println("[Database] Seeded default users: admin/admin123, operator/operator123")
-	}
+	// 3. Users: no hardcoded logins. The SUPERADMIN comes from .env; everyone
+	// else is created from the admin panel.
+	disableLegacyDefaultUsers(db, cfg)
+	ensureSuperAdmin(db, cfg, &branch)
 
 	// 4. Default Cameras (Entry & Exit)
 	var cameraCount int64
@@ -271,5 +243,120 @@ func seedDefaultData(db *gorm.DB, cfg *config.Config) {
 			db.Create(&c)
 		}
 		log.Println("[Database] Seeded demo VIP clients with discounts")
+	}
+}
+
+// legacyDefaultUsers are the logins older builds seeded into every empty
+// database. Their passwords are public (README, login page), so any of them
+// still using the original password is switched off on start.
+var legacyDefaultUsers = []struct{ username, password string }{
+	{"admin", "admin123"},
+	{"operator", "operator123"},
+}
+
+func disableLegacyDefaultUsers(db *gorm.DB, cfg *config.Config) {
+	for _, d := range legacyDefaultUsers {
+		if d.username == cfg.SuperAdminUsername {
+			continue // ensureSuperAdmin takes this account over
+		}
+		var u domain.User
+		if err := db.Where("username = ? AND active = ?", d.username, true).First(&u).Error; err != nil {
+			continue
+		}
+		if !password.CheckPassword(d.password, u.Password) {
+			continue // password was changed: a real account now
+		}
+		if err := db.Model(&u).Updates(map[string]interface{}{"active": false, "updated_at": time.Now()}).Error; err != nil {
+			log.Printf("[Database] Could not disable default user %q: %v", d.username, err)
+			continue
+		}
+		log.Printf("[Database] Disabled default user %q (still had its public default password)", d.username)
+	}
+}
+
+// ensureSuperAdmin creates the SUPERADMIN account from .env, or brings an
+// existing one back in line with .env (role, active, password). Any other
+// SUPERADMIN (left over after SUPERADMIN_USERNAME was renamed) becomes ADMIN.
+func ensureSuperAdmin(db *gorm.DB, cfg *config.Config, branch *domain.Branch) {
+	username, pass := cfg.SuperAdminUsername, cfg.SuperAdminPassword
+	if username == "" || pass == "" {
+		var admins int64
+		db.Model(&domain.User{}).
+			Where("role IN ? AND active = ?", []domain.UserRole{domain.RoleSuperAdmin, domain.RoleAdmin}, true).
+			Count(&admins)
+		if admins == 0 {
+			log.Println("[Database] WARNING: SUPERADMIN_USERNAME / SUPERADMIN_PASSWORD are not set in .env " +
+				"and there is no active admin: nobody can log in to the admin panel")
+		}
+		return
+	}
+	if len(pass) < 8 {
+		log.Println("[Database] WARNING: SUPERADMIN_PASSWORD is shorter than 8 characters")
+	}
+
+	var u domain.User
+	err := db.Where("username = ?", username).First(&u).Error
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		hashed, herr := password.HashPassword(pass)
+		if herr != nil {
+			log.Printf("[Database] Could not hash SUPERADMIN_PASSWORD: %v", herr)
+			return
+		}
+		u = domain.User{
+			ID:        uuid.New(),
+			Username:  username,
+			Password:  hashed,
+			FullName:  cfg.SuperAdminFullName,
+			Role:      domain.RoleSuperAdmin,
+			Active:    true,
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+		if branch != nil && branch.ID != uuid.Nil {
+			u.BranchID = &branch.ID
+		}
+		if err := db.Create(&u).Error; err != nil {
+			log.Printf("[Database] Could not create superadmin %q: %v", username, err)
+			return
+		}
+		log.Printf("[Database] Created superadmin %q from .env", username)
+	case err != nil:
+		log.Printf("[Database] Could not load superadmin %q: %v", username, err)
+		return
+	default:
+		changed := false
+		if u.Role != domain.RoleSuperAdmin {
+			u.Role, changed = domain.RoleSuperAdmin, true
+		}
+		if !u.Active {
+			u.Active, changed = true, true
+		}
+		if !password.CheckPassword(pass, u.Password) {
+			hashed, herr := password.HashPassword(pass)
+			if herr != nil {
+				log.Printf("[Database] Could not hash SUPERADMIN_PASSWORD: %v", herr)
+				return
+			}
+			u.Password, changed = hashed, true
+		}
+		if u.FullName == "" {
+			u.FullName, changed = cfg.SuperAdminFullName, true
+		}
+		if changed {
+			u.UpdatedAt = time.Now()
+			if err := db.Save(&u).Error; err != nil {
+				log.Printf("[Database] Could not update superadmin %q: %v", username, err)
+				return
+			}
+			log.Printf("[Database] Superadmin %q synced with .env", username)
+		}
+	}
+
+	res := db.Model(&domain.User{}).
+		Where("role = ? AND username <> ?", domain.RoleSuperAdmin, username).
+		Updates(map[string]interface{}{"role": domain.RoleAdmin, "updated_at": time.Now()})
+	if res.RowsAffected > 0 {
+		log.Printf("[Database] %d former superadmin(s) demoted to ADMIN", res.RowsAffected)
 	}
 }
