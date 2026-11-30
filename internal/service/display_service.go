@@ -106,7 +106,9 @@ func (d *DisplayService) idleAfter(state string) time.Duration {
 
 func idleAfter(state string) time.Duration {
 	switch state {
-	case DisplayWelcome, DisplayFree, DisplayPaid:
+	case DisplayPaid:
+		return 10 * time.Second // success message, then home
+	case DisplayWelcome, DisplayFree:
 		return 15 * time.Second
 	case DisplayNoSession, DisplayError:
 		return 45 * time.Second

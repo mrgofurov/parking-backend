@@ -73,7 +73,7 @@ func (h *DisplayHandler) ListPaymentRequests(c *fiber.Ctx) error {
 	if err != nil {
 		return response.Error(c, fiber.StatusInternalServerError, err.Error())
 	}
-	return response.Success(c, fiber.Map{"mode": h.qrSvc.Mode(), "items": list})
+	return response.Success(c, fiber.Map{"mode": h.qrSvc.Mode(), "can_verify": h.qrSvc.CanVerify(), "items": list})
 }
 
 func (h *DisplayHandler) CheckPaymentRequest(c *fiber.Ctx) error {
@@ -142,7 +142,8 @@ func (h *DisplayHandler) IssueTestQR(c *fiber.Ctx) error {
 	if err != nil {
 		return response.Error(c, fiber.StatusBadRequest, err.Error())
 	}
-	return response.Success(c, fiber.Map{"payment_request": pr, "mode": h.qrSvc.Mode()}, "Sinov QR monitorga chiqarildi")
+	return response.Success(c, fiber.Map{"payment_request": pr, "mode": h.qrSvc.Mode(), "can_verify": h.qrSvc.CanVerify()},
+		"Sinov QR monitorga chiqarildi")
 }
 
 func (h *DisplayHandler) CancelPaymentRequest(c *fiber.Ctx) error {

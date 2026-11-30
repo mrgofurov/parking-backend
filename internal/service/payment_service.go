@@ -178,7 +178,7 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 	barrierErr := s.barrierSvc.OpenForLane(session.BranchID, domain.DirectionExit, barrierID, reason)
 
 	if exitCam != nil && s.display != nil {
-		msg := "To'lov qabul qilindi. Yo'lingiz ochiq!"
+		msg := "To'lov muvaffaqiyatli amalga oshirildi. Yo'lingiz ochiq!"
 		state := DisplayPaid
 		if barrierErr != nil {
 			msg = "To'lov qabul qilindi. Shlagbaum ochilmadi — operatorga murojaat qiling."

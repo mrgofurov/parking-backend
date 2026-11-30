@@ -56,7 +56,7 @@ func TestPaymentScreenTimeout(t *testing.T) {
 	if d.idleAfter(DisplayPaymentRequired) != 2*time.Minute {
 		t.Fatal("payment timeout not applied")
 	}
-	if d.idleAfter(DisplayPaid) != 15*time.Second {
+	if d.idleAfter(DisplayPaid) != 10*time.Second || d.idleAfter(DisplayWelcome) != 15*time.Second {
 		t.Fatal("other states keep their timers")
 	}
 }

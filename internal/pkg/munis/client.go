@@ -172,16 +172,16 @@ func (c *Client) accessToken(ctx context.Context, force bool) (string, error) {
 	status, respBody, err := c.do(ctx, http.MethodPost, c.cfg.ApiURL+pathAuthToken, body, nil)
 	if err != nil {
 		log.Printf("[Munis] auth request failed: %v", err)
-		return "", ErrUnavailable
+		return "", fmt.Errorf("%w: login so'rovi: %v", ErrUnavailable, err)
 	}
 	if status < 200 || status >= 300 {
 		log.Printf("[Munis] auth failed status=%d", status)
-		return "", ErrUnavailable
+		return "", fmt.Errorf("%w: login status=%d%s", ErrUnavailable, status, statusHint(status))
 	}
 	var res authResponse
 	if err := json.Unmarshal(respBody, &res); err != nil || res.AccessToken == "" {
 		log.Printf("[Munis] auth decode error: %v", err)
-		return "", ErrUnavailable
+		return "", fmt.Errorf("%w: login javobida token yo'q", ErrUnavailable)
 	}
 	c.token = res.AccessToken
 	ttl := time.Duration(res.ExpiresIn)*time.Second - time.Minute
@@ -228,7 +228,7 @@ func (c *Client) GetPayment(ctx context.Context, billNumber string) (*PaymentRes
 
 	status, body, err := c.do(ctx, http.MethodGet, endpoint, nil, map[string]string{"Authorization": "Bearer " + token})
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: payments so'rovi: %v", ErrUnavailable, err)
 	}
 	if status == http.StatusUnauthorized {
 		if token, err = c.accessToken(ctx, true); err != nil {
@@ -236,19 +236,35 @@ func (c *Client) GetPayment(ctx context.Context, billNumber string) (*PaymentRes
 		}
 		status, body, err = c.do(ctx, http.MethodGet, endpoint, nil, map[string]string{"Authorization": "Bearer " + token})
 		if err != nil {
-			return nil, ErrUnavailable
+			return nil, fmt.Errorf("%w: payments so'rovi: %v", ErrUnavailable, err)
 		}
 	}
 	if status < 200 || status >= 300 {
 		log.Printf("[Munis] payments unexpected status=%d body=%s", status, string(body))
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: payments status=%d%s", ErrUnavailable, status, statusHint(status))
 	}
 	var res PaymentResponse
 	if err := json.Unmarshal(body, &res); err != nil {
 		log.Printf("[Munis] payments decode error: %v body=%s", err, string(body))
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: payments javobini o'qib bo'lmadi", ErrUnavailable)
 	}
 	return &res, nil
+}
+
+// statusHint explains the statuses seen when going through the magnitgo-crm
+// relay, so the reason shows up in the admin panel instead of a bare code.
+func statusHint(status int) string {
+	switch status {
+	case http.StatusForbidden:
+		return " (relay rad etdi: IP ruxsat ro'yxatida yo'q yoki MUNIS_PROXY_SECRET noto'g'ri)"
+	case http.StatusUnauthorized:
+		return " (MUNIS_API_USERNAME / MUNIS_API_PASSWORD noto'g'ri)"
+	case http.StatusNotFound:
+		return " (manzil topilmadi: MUNIS_API_URL ni tekshiring)"
+	case http.StatusBadGateway, http.StatusGatewayTimeout, http.StatusServiceUnavailable:
+		return " (Munis/relay javob bermadi)"
+	}
+	return ""
 }
 
 func (c *Client) do(ctx context.Context, method, fullURL string, body []byte, headers map[string]string) (int, []byte, error) {

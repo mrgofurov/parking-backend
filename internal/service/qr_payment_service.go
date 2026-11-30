@@ -37,9 +37,14 @@ var ErrQRDisabled = errors.New("QR to'lov (Munis) sozlanmagan")
 // the exit barrier opened via PaymentService.
 type QRPaymentService interface {
 	Mode() string
+	// CanVerify: payments can be looked up in Munis (without it a paid QR is
+	// never noticed and the barrier stays closed).
+	CanVerify() bool
 	// RequestForSession returns the pending QR for the session, creating one
 	// when there is none (or the old one expired).
 	RequestForSession(session *domain.ParkingSession, cameraID *uuid.UUID) (*domain.PaymentRequest, error)
+	// Check asks Munis now. Unlike the background poll it also takes an
+	// EXPIRED request (paid after its QR timed out): an operator is there.
 	Check(id uuid.UUID) (*domain.PaymentRequest, error)
 	MockPay(id uuid.UUID) (*domain.PaymentRequest, error)
 	// DemoPay settles a MOCK request by its bill number (training QR scanned
@@ -129,6 +134,10 @@ func NewQRPaymentService(cfg *config.Config, repos *repository.RepositoryContain
 
 func (s *qrPaymentService) Mode() string { return s.mode }
 
+func (s *qrPaymentService) CanVerify() bool { return s.mode == QRModeLive && s.client.CanVerify() }
+
+const errVerifyNotConfigured = "To'lovni tekshirib bo'lmaydi: serverda MUNIS_API_USERNAME / MUNIS_API_PASSWORD kiritilmagan"
+
 // newBillNumber: 15 digits (yyMMddHHmm + 5 random) — well under Munis' 25-char
 // receiptNumber limit and numeric like magnitgo-crm's sale_number.
 func newBillNumber() string {
@@ -209,17 +218,37 @@ func (s *qrPaymentService) RequestForSession(session *domain.ParkingSession, cam
 }
 
 // checkOne asks Munis whether the request was paid and completes it if so.
+// Only PENDING requests unless allowExpired (manual check by an operator).
 func (s *qrPaymentService) checkOne(pr *domain.PaymentRequest) (*domain.PaymentRequest, error) {
-	if pr.Status != domain.PaymentRequestPending || pr.Provider != ProviderMunis || !s.client.CanVerify() {
+	return s.check(pr, false)
+}
+
+func (s *qrPaymentService) check(pr *domain.PaymentRequest, allowExpired bool) (*domain.PaymentRequest, error) {
+	if pr.Provider != ProviderMunis {
 		return pr, nil
+	}
+	if pr.Status != domain.PaymentRequestPending && !(allowExpired && pr.Status == domain.PaymentRequestExpired) {
+		return pr, nil
+	}
+	now := time.Now()
+	if !s.client.CanVerify() {
+		if pr.LastError != errVerifyNotConfigured {
+			pr.LastError = errVerifyNotConfigured
+			pr.UpdatedAt = now
+			_ = s.repos.PaymentRequest.Update(pr)
+		}
+		return pr, errors.New(errVerifyNotConfigured)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	now := time.Now()
 	pr.LastCheckedAt = &now
 	res, err := s.client.GetPayment(ctx, pr.BillNumber)
 	if err != nil {
+		if pr.LastError != err.Error() {
+			// Logged once per change, not on every 3-second poll.
+			log.Printf("[QRPay] %s bill=%s: to'lovni tekshirib bo'lmadi: %v\n", pr.PlateNumber, pr.BillNumber, err)
+		}
 		pr.LastError = err.Error()
 		pr.UpdatedAt = now
 		_ = s.repos.PaymentRequest.Update(pr)
@@ -234,6 +263,14 @@ func (s *qrPaymentService) checkOne(pr *domain.PaymentRequest) (*domain.PaymentR
 
 	paid := res.ResponseBody.PaidSum()
 	ref := fmt.Sprintf("MUNIS:%d", res.ResponseBody.PaymentID)
+	if pr.Status == domain.PaymentRequestExpired {
+		// Paid after the QR timed out: the money is real, settle it.
+		if won, _ := s.repos.PaymentRequest.MarkStatus(pr.ID, domain.PaymentRequestExpired, domain.PaymentRequestPending); !won {
+			return s.repos.PaymentRequest.GetByID(pr.ID)
+		}
+		pr.Status = domain.PaymentRequestPending
+		log.Printf("[QRPay] %s bill=%s: muddati o'tgan QR to'langan ekan, qabul qilinmoqda\n", pr.PlateNumber, pr.BillNumber)
+	}
 	if !munis.AmountMatches(paid, pr.Amount) {
 		log.Printf("[QRPay] %s: summa mos emas bill=%s to'landi=%.2f kutilgan=%.0f\n", pr.PlateNumber, pr.BillNumber, paid, pr.Amount)
 		pr.ExternalPaymentID = ref
@@ -302,7 +339,7 @@ func (s *qrPaymentService) Check(id uuid.UUID) (*domain.PaymentRequest, error) {
 	if err != nil {
 		return nil, errors.New("to'lov so'rovi topilmadi")
 	}
-	return s.checkOne(pr)
+	return s.check(pr, true)
 }
 
 func (s *qrPaymentService) MockPay(id uuid.UUID) (*domain.PaymentRequest, error) {
