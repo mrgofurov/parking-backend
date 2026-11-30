@@ -241,6 +241,18 @@ func (c *Client) GetPayment(ctx context.Context, billNumber string) (*PaymentRes
 			return nil, fmt.Errorf("%w: payments so'rovi: %v", ErrUnavailable, err)
 		}
 	}
+	if status == http.StatusNotFound {
+		// Munis answers "no payment for this bill yet" with HTTP 404 and its
+		// usual JSON envelope (seen live 2026-11-30): that is "not paid", not
+		// an error. A 404 without that envelope (wrong URL) still is one.
+		var nf PaymentResponse
+		if err := json.Unmarshal(body, &nf); err == nil && (nf.Code != CodeSuccess || nf.Msg != "") {
+			if nf.Code == CodeSuccess {
+				nf.Code = CodeNotFound
+			}
+			return &nf, nil
+		}
+	}
 	if status < 200 || status >= 300 {
 		log.Printf("[Munis] payments unexpected status=%d body=%s", status, string(body))
 		return nil, fmt.Errorf("%w: payments status=%d%s, javob: %s", ErrUnavailable, status, statusHint(status), bodySnippet(body))

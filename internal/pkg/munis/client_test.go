@@ -105,3 +105,31 @@ func TestRefusedLoginShowsMunisReason(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestPaymentNotYetPaidAs404(t *testing.T) {
+	notFound := `{"code":2,"msg":"Платеж не найден","response_body":null}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/service/auth/token":
+			_, _ = w.Write([]byte(`{"accessToken":"t","expiresIn":3600}`))
+		case "/1.0.0/api/payments":
+			if r.URL.Query().Get("bill_number") == "wrong-url" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`<html>404 page not found</html>`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(notFound))
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(Config{ApiURL: srv.URL, Username: "u", Password: "p"})
+
+	res, err := c.GetPayment(context.Background(), "261201002590169")
+	if err != nil || res.Found() {
+		t.Fatalf("JSON 404 should be 'not paid yet': res=%+v err=%v", res, err)
+	}
+	if _, err := c.GetPayment(context.Background(), "wrong-url"); err == nil {
+		t.Fatal("a 404 without Munis's envelope must stay an error")
+	}
+}
