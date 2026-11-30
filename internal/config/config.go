@@ -57,6 +57,11 @@ type Config struct {
 	MunisQRApiURL    string
 	MunisQRAuthToken string
 	MunisOriginalQR  string
+	// MunisProxySecret: shared secret for magnitgo-crm's UzQR relay (Munis
+	// accepts only that server's IP). Set it when MUNIS_*_URL point at
+	// https://api-erp.magnitgo.uz/v1/parking-uzqr; must equal that server's
+	// PARKING_UZQR_PROXY_SECRET.
+	MunisProxySecret string
 
 	// Click (SHOP API + payment link). Mode: "live" | "mock" | "off".
 	// Empty = live when configured, else off.
@@ -122,6 +127,7 @@ func LoadConfig() *Config {
 		MunisQRApiURL:    getEnv("MUNIS_QR_API_URL", ""),
 		MunisQRAuthToken: getEnv("MUNIS_QR_AUTH_TOKEN", ""),
 		MunisOriginalQR:  getEnv("MUNIS_ORIGINAL_QR", ""),
+		MunisProxySecret: getEnv("MUNIS_PROXY_SECRET", ""),
 
 		ClickMode:           getEnv("CLICK_MODE", ""),
 		ClickServiceID:      getEnv("CLICK_SERVICE_ID", ""),

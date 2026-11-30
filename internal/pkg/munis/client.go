@@ -6,6 +6,12 @@
 //     receiptNumber (the bill number the payment is later looked up by).
 //   - GET  {ApiURL}/1.0.0/api/payments?bill_number=… — bank network (reached
 //     through the IPsec tunnel), Bearer token from POST /service/auth/token.
+//
+// Munis/NBU accept only magnitgo-crm's server IP, so in production both URLs
+// point at magnitgo-crm's relay (https://api-erp.magnitgo.uz/v1/parking-uzqr),
+// which passes our requests on unchanged; ProxySecret goes with every call as
+// the X-Parking-Proxy-Secret header the relay requires. The credentials stay
+// ours — the relay never adds its own.
 package munis
 
 import (
@@ -33,6 +39,9 @@ const (
 	CodeNotFound = 2
 
 	sumsToTiyin = 100
+
+	// ProxySecretHeader is what magnitgo-crm's parking UzQR relay checks.
+	ProxySecretHeader = "X-Parking-Proxy-Secret"
 )
 
 var (
@@ -48,6 +57,9 @@ type Config struct {
 	QRApiURL    string // qr/generate API (public)
 	QRAuthToken string
 	OriginalQR  string // optional: merchant's static QR
+	// ProxySecret: sent as X-Parking-Proxy-Secret when the URLs point at the
+	// magnitgo-crm relay. Empty = header not sent (talking to Munis directly).
+	ProxySecret string
 }
 
 type Client struct {
@@ -250,6 +262,9 @@ func (c *Client) do(ctx context.Context, method, fullURL string, body []byte, he
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if c.cfg.ProxySecret != "" {
+		req.Header.Set(ProxySecretHeader, c.cfg.ProxySecret)
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

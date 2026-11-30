@@ -144,7 +144,7 @@ Munis o'chiq (`MUNIS_MODE=off`) bo'lsa ham Click ishlaydi: to'lov so'rovi QR'siz
 - `mock` — sinov rejimi: admin paneldagi "Sinov: QR to'lovini simulyatsiya qilish" tugmasi to'lovni tushgandek qiladi;
 - `off` — QR ko'rsatilmaydi, faqat kassa.
 
-`live` uchun kerakli sozlamalar: `MUNIS_QR_API_URL`, `MUNIS_QR_AUTH_TOKEN` (QR yaratish), `MUNIS_API_URL`, `MUNIS_API_USERNAME`, `MUNIS_API_PASSWORD` (to'lovni tekshirish). To'lovni tekshirish API'si bank tarmog'ida joylashgan, shuning uchun parking serveridan unga IPsec tunnel orqali kirish bo'lishi shart. To'liq ro'yxat `.env.example` faylida.
+`live` uchun kerakli sozlamalar: `MUNIS_QR_API_URL`, `MUNIS_QR_AUTH_TOKEN` (QR yaratish), `MUNIS_API_URL`, `MUNIS_API_USERNAME`, `MUNIS_API_PASSWORD` (to'lovni tekshirish). Munis/NBU faqat magnitgo-crm serveri IP'sini qabul qiladi (to'lovni tekshirish API'si o'sha serverdagi IPsec tunnel ortida), shuning uchun parking so'rovlari o'sha serverdagi relay orqali boradi: ikkala URL ham `https://api-erp.magnitgo.uz/v1/parking-uzqr`, `MUNIS_PROXY_SECRET` esa magnitgo-crm'dagi `PARKING_UZQR_PROXY_SECRET` bilan bir xil bo'ladi. Relay faqat parking VPS IP'sidan va shu secret bilan kelgan so'rovni o'tkazadi, Munis javobini o'zgartirmasdan qaytaradi. Auth-Token va login/parol parkingning o'z merchant ma'lumotlari. To'liq ro'yxat `.env.example` faylida.
 
 ## Device-agent (backend bulutda, uskunalar parkovkada)
 

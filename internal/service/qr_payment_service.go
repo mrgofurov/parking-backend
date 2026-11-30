@@ -74,6 +74,7 @@ func NewQRPaymentService(cfg *config.Config, repos *repository.RepositoryContain
 		QRApiURL:    strings.TrimRight(cfg.MunisQRApiURL, "/"),
 		QRAuthToken: cfg.MunisQRAuthToken,
 		OriginalQR:  cfg.MunisOriginalQR,
+		ProxySecret: cfg.MunisProxySecret,
 	})
 
 	mode := strings.ToLower(strings.TrimSpace(cfg.MunisMode))
