@@ -49,6 +49,10 @@ type QRPaymentService interface {
 	// (Click). An EXPIRED request is still accepted: the money is real.
 	CompleteExternal(id uuid.UUID, paid float64, ref, operatorName string) (*domain.PaymentRequest, error)
 	Cancel(id uuid.UUID) (*domain.PaymentRequest, error)
+	// IssueTest shows a real QR for amount on an exit lane's monitor, backed by
+	// a throwaway session (plate TestPlate), to try the whole UzQR chain on
+	// production with a small sum.
+	IssueTest(cam *domain.Camera, amount float64, operatorName string) (*domain.PaymentRequest, error)
 	List(status string, limit int) ([]domain.PaymentRequest, error)
 	Run(ctx context.Context)
 }
@@ -355,6 +359,102 @@ func (s *qrPaymentService) Cancel(id uuid.UUID) (*domain.PaymentRequest, error) 
 	}
 	pr.Status = domain.PaymentRequestCancelled
 	return pr, nil
+}
+
+// TestPlate is the plate of the throwaway session behind a test QR.
+const TestPlate = "SINOV"
+
+// IssueTest: paying the test QR goes through the normal path, so the money is
+// recorded as a QR payment of the SINOV session and the lane's exit barrier
+// opens, exactly as for a real car. Pressing it again while the previous test
+// QR (same lane, same sum) is still valid shows that one again instead of
+// making a new one, since it may already have been scanned.
+func (s *qrPaymentService) IssueTest(cam *domain.Camera, amount float64, operatorName string) (*domain.PaymentRequest, error) {
+	if s.mode == QRModeOff {
+		return nil, errors.New("UzQR o'chiq (MUNIS_MODE=off yoki Munis kalitlari kiritilmagan)")
+	}
+	if cam == nil || cam.Direction != domain.DirectionExit {
+		return nil, errors.New("sinov QR faqat chiqish kamerasi monitoriga chiqariladi")
+	}
+	amount = munis.ChargedSum(amount)
+	if amount <= 0 {
+		return nil, errors.New("summa 0 dan katta bo'lishi kerak")
+	}
+
+	if old, err := s.repos.ParkingSession.FindActiveByPlate(TestPlate); err == nil && old != nil {
+		pending, _ := s.repos.PaymentRequest.GetPendingBySession(old.ID)
+		if pending != nil && time.Now().Before(pending.ExpiresAt) && pending.Amount == amount &&
+			old.ExitCameraID != nil && *old.ExitCameraID == cam.ID {
+			s.showTest(cam, old, pending)
+			return pending, nil
+		}
+		if pending != nil {
+			// Paid in the meantime? Then completion has already closed it.
+			if checked, _ := s.checkOne(pending); checked != nil && checked.Status == domain.PaymentRequestPaid {
+				return nil, errors.New("oldingi sinov QR hozirgina to'landi — qaytadan bosing")
+			}
+			_, _ = s.repos.PaymentRequest.MarkStatus(pending.ID, domain.PaymentRequestPending, domain.PaymentRequestCancelled)
+		}
+		old.Status = domain.SessionCancelled
+		old.UpdatedAt = time.Now()
+		_ = s.repos.ParkingSession.Update(old)
+	}
+
+	tariff, err := s.repos.Tariff.GetDefault()
+	if err != nil {
+		return nil, fmt.Errorf("tarif topilmadi: %w", err)
+	}
+	now := time.Now()
+	camID := cam.ID
+	session := &domain.ParkingSession{
+		ID:            uuid.New(),
+		SessionCode:   generateSessionCode(),
+		BranchID:      cam.BranchID,
+		PlateNumber:   TestPlate,
+		EntryTime:     now,
+		ExitTime:      &now,
+		ExitCameraID:  &camID,
+		TariffID:      tariff.ID,
+		CalculatedFee: amount,
+		FinalFee:      amount,
+		Status:        domain.SessionActive,
+		Notes:         "Sinov QR (UzQR): " + operatorName,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := s.repos.ParkingSession.Create(session); err != nil {
+		return nil, fmt.Errorf("sinov sessiyasini saqlab bo'lmadi: %w", err)
+	}
+
+	pr, err := s.RequestForSession(session, &camID)
+	if err != nil {
+		session.Status = domain.SessionCancelled
+		session.UpdatedAt = time.Now()
+		_ = s.repos.ParkingSession.Update(session)
+		return nil, err
+	}
+	log.Printf("[QRPay] Sinov QR: %s, %.0f so'm, bill=%s (%s)\n", cam.Code, amount, pr.BillNumber, operatorName)
+	s.showTest(cam, session, pr)
+	return pr, nil
+}
+
+func (s *qrPaymentService) showTest(cam *domain.Camera, session *domain.ParkingSession, pr *domain.PaymentRequest) {
+	if s.display == nil {
+		return
+	}
+	s.display.Set(cam, DisplayState{
+		State:            DisplayPaymentRequired,
+		PlateNumber:      session.PlateNumber,
+		EntryTime:        &session.EntryTime,
+		ExitTime:         session.ExitTime,
+		Amount:           pr.Amount,
+		CalculatedFee:    pr.Amount,
+		Description:      "Sinov to'lovi",
+		QRPayload:        pr.QRPayload,
+		PaymentRequestID: &pr.ID,
+		ExpiresAt:        &pr.ExpiresAt,
+		Message:          "QR kodni skanerlab to'lang",
+	})
 }
 
 func (s *qrPaymentService) List(status string, limit int) ([]domain.PaymentRequest, error) {

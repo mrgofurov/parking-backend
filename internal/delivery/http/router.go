@@ -8,6 +8,7 @@ import (
 	"github.com/smart-parking/parking-backend/internal/config"
 	"github.com/smart-parking/parking-backend/internal/delivery/http/handler"
 	"github.com/smart-parking/parking-backend/internal/delivery/http/middleware"
+	"github.com/smart-parking/parking-backend/internal/domain"
 	"github.com/smart-parking/parking-backend/internal/repository"
 	"github.com/smart-parking/parking-backend/internal/service"
 )
@@ -116,6 +117,7 @@ func SetupRoutes(
 	protected.Post("/payment-requests/:id/check", h.Display.CheckPaymentRequest)
 	protected.Post("/payment-requests/:id/mock-pay", h.Display.MockPayPaymentRequest)
 	protected.Post("/payment-requests/:id/cancel", h.Display.CancelPaymentRequest)
+	protected.Post("/payment-requests/test", middleware.RequireRole(domain.RoleSuperAdmin), h.Display.IssueTestQR)
 
 	// Users: SUPERADMIN manages admins + operators, ADMIN manages operators
 	// (enforced in the handler)

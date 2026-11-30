@@ -120,6 +120,31 @@ func demoPage(title, text, color string) string {
 		`<p style="color:#888;font-size:14px">Smart Parking — o'quv rejimi (MUNIS_MODE=mock)</p></div></body></html>`
 }
 
+// IssueTestQR: POST /api/v1/payment-requests/test {camera_id, amount}
+// (SUPERADMIN). Shows a real QR for a small sum on an exit lane's monitor.
+func (h *DisplayHandler) IssueTestQR(c *fiber.Ctx) error {
+	var req struct {
+		CameraID string  `json:"camera_id"`
+		Amount   float64 `json:"amount"`
+	}
+	if err := c.BodyParser(&req); err != nil {
+		return response.Error(c, fiber.StatusBadRequest, "Noto'g'ri so'rov formati")
+	}
+	if req.Amount < 100 || req.Amount > 100000 {
+		return response.Error(c, fiber.StatusBadRequest, "Sinov summasi 100 dan 100 000 so'mgacha bo'lishi kerak")
+	}
+	cam, err := h.anprSvc.ResolveCamera(req.CameraID)
+	if err != nil || cam == nil {
+		return response.Error(c, fiber.StatusNotFound, "Kamera topilmadi")
+	}
+	operator, _ := c.Locals("username").(string)
+	pr, err := h.qrSvc.IssueTest(cam, req.Amount, operator)
+	if err != nil {
+		return response.Error(c, fiber.StatusBadRequest, err.Error())
+	}
+	return response.Success(c, fiber.Map{"payment_request": pr, "mode": h.qrSvc.Mode()}, "Sinov QR monitorga chiqarildi")
+}
+
 func (h *DisplayHandler) CancelPaymentRequest(c *fiber.Ctx) error {
 	id, err := uuid.Parse(c.Params("id"))
 	if err != nil {
