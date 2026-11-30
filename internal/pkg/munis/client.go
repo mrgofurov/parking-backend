@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -175,8 +176,9 @@ func (c *Client) accessToken(ctx context.Context, force bool) (string, error) {
 		return "", fmt.Errorf("%w: login so'rovi: %v", ErrUnavailable, err)
 	}
 	if status < 200 || status >= 300 {
-		log.Printf("[Munis] auth failed status=%d", status)
-		return "", fmt.Errorf("%w: login status=%d%s", ErrUnavailable, status, statusHint(status))
+		// A refused login carries no token, only Munis's reason: safe to show.
+		log.Printf("[Munis] auth failed status=%d body=%s", status, bodySnippet(respBody))
+		return "", fmt.Errorf("%w: login status=%d%s, javob: %s", ErrUnavailable, status, statusHint(status), bodySnippet(respBody))
 	}
 	var res authResponse
 	if err := json.Unmarshal(respBody, &res); err != nil || res.AccessToken == "" {
@@ -241,7 +243,7 @@ func (c *Client) GetPayment(ctx context.Context, billNumber string) (*PaymentRes
 	}
 	if status < 200 || status >= 300 {
 		log.Printf("[Munis] payments unexpected status=%d body=%s", status, string(body))
-		return nil, fmt.Errorf("%w: payments status=%d%s", ErrUnavailable, status, statusHint(status))
+		return nil, fmt.Errorf("%w: payments status=%d%s, javob: %s", ErrUnavailable, status, statusHint(status), bodySnippet(body))
 	}
 	var res PaymentResponse
 	if err := json.Unmarshal(body, &res); err != nil {
@@ -255,6 +257,8 @@ func (c *Client) GetPayment(ctx context.Context, billNumber string) (*PaymentRes
 // relay, so the reason shows up in the admin panel instead of a bare code.
 func statusHint(status int) string {
 	switch status {
+	case http.StatusBadRequest:
+		return " (Munis so'rovni rad etdi: odatda login/parol noto'g'ri yoki bo'sh)"
 	case http.StatusForbidden:
 		return " (relay rad etdi: IP ruxsat ro'yxatida yo'q yoki MUNIS_PROXY_SECRET noto'g'ri)"
 	case http.StatusUnauthorized:
@@ -265,6 +269,18 @@ func statusHint(status int) string {
 		return " (Munis/relay javob bermadi)"
 	}
 	return ""
+}
+
+// bodySnippet: an error reply, trimmed for a log line / admin message.
+func bodySnippet(b []byte) string {
+	t := strings.TrimSpace(string(b))
+	if t == "" {
+		return "(bo'sh)"
+	}
+	if len(t) > 300 {
+		t = t[:300] + "…"
+	}
+	return t
 }
 
 func (c *Client) do(ctx context.Context, method, fullURL string, body []byte, headers map[string]string) (int, []byte, error) {

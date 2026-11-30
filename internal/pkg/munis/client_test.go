@@ -2,6 +2,7 @@ package munis
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -88,5 +89,19 @@ func TestClientWithoutRelaySendsNoSecret(t *testing.T) {
 	}
 	if got != "" {
 		t.Fatalf("secret header sent without a relay: %q", got)
+	}
+}
+
+func TestRefusedLoginShowsMunisReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"Invalid user credentials"}`))
+	}))
+	defer srv.Close()
+	c := NewClient(Config{ApiURL: srv.URL, Username: "u", Password: "p"})
+	_, err := c.GetPayment(context.Background(), "1")
+	if err == nil || !errors.Is(err, ErrUnavailable) ||
+		!strings.Contains(err.Error(), "status=400") || !strings.Contains(err.Error(), "Invalid user credentials") {
+		t.Fatalf("err = %v", err)
 	}
 }
