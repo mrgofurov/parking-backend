@@ -300,6 +300,9 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		// is free afterwards, the next waiting car must follow.
 		defer func() {
 			if s.display.HeldBy(cam) == "" {
+				if err != nil { // saving its open session failed
+					s.retryQueued(cam, el, queuedExit{plate: cleanPlate, snapshot: snapshotPath, readAt: time.Now(), hadActive: true}, err)
+				}
 				s.scheduleDrain(cam.ID, s.queueNextWait)
 			}
 		}()
@@ -328,6 +331,9 @@ type laneCtx struct {
 	// fromQueue: the car waited behind another one and has not passed yet,
 	// so the reopen guard (car seen again right after its exit) is wrong.
 	fromQueue bool
+	// waited: how long it stood in the queue. A car that paid meanwhile must
+	// not run out of its exit grace there.
+	waited time.Duration
 }
 
 func (s *anprService) openLane(l laneCtx, reason string) (bool, string) {
@@ -441,7 +447,7 @@ func (s *anprService) handleExit(
 		// Paid moments ago (operator / earlier QR)? Let it out.
 		grace := time.Duration(s.cfg.ExitGraceMinutes) * time.Minute
 		if grace > 0 {
-			if recent, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-grace)); err == nil && recent != nil {
+			if recent, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-grace-l.waited)); err == nil && recent != nil {
 				// A held payment (paid while another car's QR was up) never
 				// opened the barrier: its exit time is not a real exit.
 				if !l.fromQueue && !s.display.HasHeldPayment(l.cam, plate) && s.withinReopenGuard(recent.ExitTime) {

@@ -40,8 +40,9 @@ type Config struct {
 	// barrier only if the entry / exit happened longer ago than this.
 	ReopenGuardSeconds int
 	// DisplayPaymentSeconds: the exit monitor leaves the payment screen (QR)
-	// for the home screen after this long without payment. Normally it goes
-	// back sooner: capture-service reports when the car has left the camera.
+	// for the home screen after this long without payment, but a real car's QR
+	// stays at least 15 min (service.unpaidHoldMax). Normally it goes back
+	// sooner: capture-service reports when the car has left the camera.
 	DisplayPaymentSeconds int
 	// DeviceCheckSeconds: how often cameras and barriers are checked for
 	// online / offline.

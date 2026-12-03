@@ -332,8 +332,12 @@ func (s *qrPaymentService) showError(pr *domain.PaymentRequest, msg string) {
 		return
 	}
 	// Not over another car's screen: that car stands at the barrier now.
-	s.display.SetIf(cam, func(cur DisplayState) bool { return !blocks(&cur) || cur.PlateNumber == pr.PlateNumber },
-		DisplayState{State: DisplayError, PlateNumber: pr.PlateNumber, Amount: pr.Amount, Message: msg})
+	s.display.Update(cam, func(cur DisplayState) (DisplayState, bool) {
+		atBarrier := blocks(&cur) && cur.PlateNumber == pr.PlateNumber
+		// unpaid holds the lane: not for an old bill whose car is gone.
+		return DisplayState{State: DisplayError, PlateNumber: pr.PlateNumber, Amount: pr.Amount, Message: msg, unpaid: atBarrier},
+			atBarrier || !blocks(&cur)
+	})
 }
 
 func (s *qrPaymentService) Check(id uuid.UUID) (*domain.PaymentRequest, error) {
@@ -546,7 +550,7 @@ func (s *qrPaymentService) reissueIfDisplayed(old *domain.PaymentRequest) {
 	}
 	if err != nil {
 		s.display.SetIf(cam, stillShown, DisplayState{State: DisplayError, PlateNumber: session.PlateNumber,
-			Amount: session.FinalFee, Message: "QR muddati tugadi. Operatorga murojaat qiling."})
+			Amount: session.FinalFee, Message: "QR muddati tugadi. Operatorga murojaat qiling.", unpaid: true})
 		return
 	}
 	s.display.Update(cam, func(cur DisplayState) (DisplayState, bool) {

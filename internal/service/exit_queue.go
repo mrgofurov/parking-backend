@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/smart-parking/parking-backend/internal/domain"
+	"gorm.io/gorm"
 )
 
 // Exit lane queue.
@@ -19,15 +21,20 @@ import (
 //
 // One car at a time owns the exit monitor. While a known car blocks the lane
 // (PAYMENT_REQUIRED, or ERROR after a payment), reads of other plates wait in
-// a FIFO per exit camera. When the lane is released (payment → PAID, timeout,
-// lane clear, manual barrier open) the next car is handled as if just read:
+// a FIFO per exit camera. When the lane is released (payment → PAID, lane
+// clear, manual barrier open; unpaidHoldMax is the fallback) the next car is
+// handled as if just read:
 // free → barrier opens, otherwise its own QR is shown.
 const (
-	exitQueueMax    = 5
-	exitQueueMaxAge = 10 * time.Minute
+	exitQueueMax = 5
+	// Longer than one car may hold the lane, or the cars behind it are lost.
+	exitQueueMaxAge = 2 * unpaidHoldMax
 	// How long the PAID / FREE screen of the car in front stays before the
 	// next car's screen replaces it (anprService.queueNextWait).
 	exitQueueNextWait = 3 * time.Second
+	// A car whose turn failed (database error) is tried again this many times,
+	// queueNextWait apart.
+	exitQueueRetries = 10
 )
 
 type queuedExit struct {
@@ -37,6 +44,7 @@ type queuedExit struct {
 	// hadActive: the car had an open session when read, so it has not left
 	// yet and the reopen guard must not stop it when its turn comes.
 	hadActive bool
+	failed    int // turns that ended with an error
 }
 
 type exitLane struct {
@@ -80,21 +88,24 @@ func pruneLocked(el *exitLane, now time.Time) {
 // to send back, or nil when the read should be handled now.
 func (s *anprService) enqueueIfBehind(el *exitLane, cam *domain.Camera, plate, snapshot string) *ANPRProcessResult {
 	// DB lookups first, outside queueMu.
-	hasActive := false
-	if a, err := s.repos.ParkingSession.FindActiveByPlate(plate); err == nil && a != nil {
-		hasActive = true
-	}
+	a, err := s.repos.ParkingSession.FindActiveByPlate(plate)
+	hasActive := err == nil && a != nil
+	// known: a real car of ours, not a misread. A failed lookup proves nothing.
+	known := hasActive || lookupFailed(err)
 	// Paid at the cashier while another car's QR was up: not let out yet, so
 	// it waits like a car with an open session.
 	if !hasActive && s.display.HasHeldPayment(cam, plate) {
-		hasActive = true
+		hasActive, known = true, true
 	}
 	justLeft := false
-	if !hasActive && s.cfg.ReopenGuardSeconds > 0 {
-		since := time.Now().Add(-time.Duration(s.cfg.ReopenGuardSeconds) * time.Second)
-		if r, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, since); err == nil && r != nil {
+	if !hasActive {
+		window := max(time.Duration(s.cfg.ReopenGuardSeconds)*time.Second, time.Duration(s.cfg.ExitGraceMinutes)*time.Minute)
+		r, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-window))
+		if err == nil && r != nil {
+			known = true // paid before it drove up
 			justLeft = s.withinReopenGuard(r.ExitTime)
 		}
+		known = known || lookupFailed(err)
 	}
 
 	s.queueMu.Lock()
@@ -118,6 +129,14 @@ func (s *anprService) enqueueIfBehind(el *exitLane, cam *domain.Camera, plate, s
 	if justLeft {
 		res.Ignored = true
 		res.Message = "Avtomobil hozirgina chiqqan, shlagbaum qayta ochilmadi"
+		return res
+	}
+	// The car in front misread: queued, it would get a turn of its own and the
+	// monitor would show "entry not recorded" to the next driver.
+	if blocker != "" && !known && similarPlates(plate, blocker) {
+		log.Printf("[ANPR] %s: %s — oldinda turgan %s ning xato o'qilishi, navbatga qo'yilmadi\n", cam.Code, plate, blocker)
+		res.Ignored = true
+		res.Message = fmt.Sprintf("Oldinda turgan %s xato o'qilgan, signal e'tiborga olinmadi", blocker)
 		return res
 	}
 	// The first waiting car read again while nothing holds the lane: it is
@@ -240,6 +259,10 @@ func (s *anprService) laneFreed(cam domain.Camera, prev, next DisplayState) {
 func (s *anprService) drainLane(camID uuid.UUID) {
 	cam, err := s.repos.Camera.GetByID(camID)
 	if err != nil || cam == nil {
+		if lookupFailed(err) {
+			log.Printf("[ANPR] chiqish navbati: kamera o'qilmadi: %v\n", err)
+			s.scheduleDrain(camID, s.queueNextWait)
+		}
 		return
 	}
 	if s.display.HeldBy(cam) != "" {
@@ -280,24 +303,78 @@ func (s *anprService) drainLane(camID uuid.UUID) {
 	el.queue = el.queue[1:]
 	s.queueMu.Unlock()
 
-	branch, err := s.repos.Branch.GetByID(cam.BranchID)
-	if err != nil || branch == nil {
-		log.Printf("[ANPR] %s: navbatdagi %s uchun filial topilmadi\n", cam.Code, head.plate)
-		s.scheduleDrain(camID, s.queueNextWait)
-		return
-	}
-	id := cam.ID
-	lane := laneCtx{cam: cam, camID: &id, barrierID: cam.BarrierID, branch: branch,
-		direction: domain.DirectionExit, fromQueue: head.hadActive}
 	log.Printf("[ANPR] %s: navbatdagi %s ko'rib chiqilmoqda\n", cam.Code, head.plate)
-	if _, err := s.handleExit(head.plate, lane, s.activeClient(head.plate), head.snapshot, time.Now()); err != nil {
-		log.Printf("[ANPR] %s: navbatdagi %s xato: %v\n", cam.Code, head.plate, err)
+	if err := s.handleQueued(cam, head); err != nil {
+		s.retryQueued(cam, el, head, err)
 	}
 
 	// Nothing holds the lane (free / already paid)? Next car after a pause.
 	if s.display.HeldBy(cam) == "" {
 		s.scheduleDrain(camID, s.queueNextWait)
 	}
+}
+
+func (s *anprService) handleQueued(cam *domain.Camera, q queuedExit) error {
+	branch, err := s.repos.Branch.GetByID(cam.BranchID)
+	if err != nil {
+		return fmt.Errorf("filial topilmadi: %w", err)
+	}
+	// handleExit takes a failed lookup for "no session".
+	if _, err := s.repos.ParkingSession.FindActiveByPlate(q.plate); lookupFailed(err) {
+		return err
+	}
+	id := cam.ID
+	// After a failed turn the car was at the barrier with the lane free: if its
+	// session is closed now, the payment has let it out and the reopen guard
+	// applies again.
+	lane := laneCtx{cam: cam, camID: &id, barrierID: cam.BarrierID, branch: branch,
+		direction: domain.DirectionExit, fromQueue: q.hadActive && q.failed == 0, waited: time.Since(q.readAt)}
+	_, err = s.handleExit(q.plate, lane, s.activeClient(q.plate), q.snapshot, time.Now())
+	return err
+}
+
+// retryQueued: the turn of q (queued, or read live on a free lane) failed. capture-service won't send the car again,
+// so it goes back to the front of the queue; the caller arms the next try.
+// After the last try the driver is sent to the operator and the lane stays
+// held: the car is still at the barrier. Caller holds el.mu.
+func (s *anprService) retryQueued(cam *domain.Camera, el *exitLane, q queuedExit, cause error) {
+	q.failed++
+	if q.failed > exitQueueRetries {
+		log.Printf("[ANPR] %s: navbatdagi %s %d marta xato berdi, operator kerak: %v\n", cam.Code, q.plate, q.failed, cause)
+		s.display.Set(cam, DisplayState{State: DisplayError, PlateNumber: q.plate, unpaid: true,
+			Message: "Texnik nosozlik. Operatorga murojaat qiling."})
+		return
+	}
+	log.Printf("[ANPR] %s: navbatdagi %s xato, qayta uriniladi (%d/%d): %v\n", cam.Code, q.plate, q.failed, exitQueueRetries, cause)
+	s.queueMu.Lock()
+	el.queue = append([]queuedExit{q}, el.queue...)
+	s.queueMu.Unlock()
+}
+
+// lookupFailed: err is a real database error, not "no such record".
+func lookupFailed(err error) bool {
+	return err != nil && !errors.Is(err, gorm.ErrRecordNotFound)
+}
+
+// similarPlates: at most two characters differ (changed, missing or extra), so
+// one may be a misread of the other.
+func similarPlates(a, b string) bool {
+	row := make([]int, len(b)+1) // Levenshtein distance
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diag := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			diag, row[j] = row[j], min(diag+cost, row[j]+1, row[j-1]+1)
+		}
+	}
+	return row[len(b)] <= 2
 }
 
 // BarrierOpenedByOperator: the operator opened a barrier from the panel. On
@@ -320,12 +397,14 @@ func (s *anprService) BarrierOpenedByOperator(barrier domain.Barrier) {
 		if err != nil || b == nil || b.ID != barrier.ID {
 			continue
 		}
-		// A car paid at the cashier while another car's QR was up, and it is
-		// not waiting in the queue (e.g. misread): the operator is letting
-		// that paid car out — the car whose QR is up has not moved.
+		// A car paid at the cashier while another car's QR was up, and it was
+		// seen in front of that car (its own screen ended, or it was misread):
+		// the operator is letting that paid car out — the car whose QR is up
+		// has not moved. A paid car not seen here is still parked: it keeps
+		// its mark and is let out when it drives up.
 		released := ""
 		for _, paid := range s.display.HeldPayments(cam) {
-			if !s.isQueued(cam.ID, paid) {
+			if !s.isQueued(cam.ID, paid) && s.display.SeenInFront(cam, paid) {
 				released = paid
 				break
 			}
@@ -338,9 +417,23 @@ func (s *anprService) BarrierOpenedByOperator(barrier domain.Barrier) {
 		}
 		if s.display.ClearWaiting(cam) {
 			log.Printf("[ANPR] %s: shlagbaum qo'lda ochildi — oldingi mashina o'tdi deb hisoblandi\n", cam.Code)
+		} else {
+			s.dropFailedHead(cam)
 		}
 		s.display.ForgetEndedUnpaid(cam)
 		s.scheduleDrain(cam.ID, 0)
+	}
+}
+
+// dropFailedHead: the operator opened the barrier while the first queued car
+// stood at it waiting for another try. It has left: one more turn would open
+// the barrier for the car behind.
+func (s *anprService) dropFailedHead(cam *domain.Camera) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if el, ok := s.exitLanes[cam.ID]; ok && len(el.queue) > 0 && el.queue[0].failed > 0 {
+		log.Printf("[ANPR] %s: shlagbaum qo'lda ochildi — %s navbatdan olindi\n", cam.Code, el.queue[0].plate)
+		el.queue = el.queue[1:]
 	}
 }
 

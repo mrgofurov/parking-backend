@@ -45,6 +45,13 @@ type DisplayState struct {
 	ExpiresAt        *time.Time           `json:"expires_at,omitempty"`
 	Message          string               `json:"message,omitempty"`
 	UpdatedAt        time.Time            `json:"updated_at"`
+
+	// unpaid: an ERROR screen of a car that has not paid. It holds the lane
+	// as long as its QR would.
+	unpaid bool
+	// heldSince: when the car was last read. Kept when only its QR is renewed,
+	// so renewing can't hold the lane for ever.
+	heldSince time.Time
 }
 
 // DisplayService keeps the latest state per lane (camera) in memory and pushes
@@ -61,13 +68,16 @@ type DisplayService struct {
 	// the barrier was kept closed (see PaymentService). Per lane.
 	heldPaid map[uuid.UUID]map[string]time.Time
 	// endedUnpaid: cars whose QR screen ended without payment (timeout, lane
-	// clear). Such a car may still stand at the barrier and pay. Per lane.
+	// clear) or whose plate was unknown (maybe a misread). Such a car may
+	// still stand at the barrier and pay. Per lane.
 	endedUnpaid map[uuid.UUID]map[string]time.Time
 	// outbox keeps WS frames in the order states were set without holding
 	// d.mu while the hub channel may be full.
 	outbox chan DisplayState
 	// paymentTimeout: how long the payment screen (QR) stays without payment
 	paymentTimeout time.Duration
+	// unpaidHold: the same for a real car at the exit, see unpaidHoldMax
+	unpaidHold time.Duration
 	// onLaneFree is called when a lane stops being blocked by the car in
 	// front of it, so cars read behind it can be handled.
 	onLaneFree func(cam domain.Camera, prev, next DisplayState)
@@ -84,6 +94,7 @@ func NewDisplayService(hub *WebSocketHub, newLEDDriver func(addr string) ledscre
 		heldPaid:       map[uuid.UUID]map[string]time.Time{},
 		endedUnpaid:    map[uuid.UUID]map[string]time.Time{},
 		paymentTimeout: 5 * time.Minute,
+		unpaidHold:     unpaidHoldMax,
 	}
 	if newLEDDriver != nil {
 		d.led = newLEDSink(newLEDDriver)
@@ -175,8 +186,9 @@ func (d *DisplayService) noteScreenChangeLocked(camID uuid.UUID, prev, next Disp
 	switch next.State {
 	case DisplayPaid, DisplayFree:
 		delete(d.endedUnpaid, camID) // the barrier opened: the lane moved on
-	case DisplayIdle:
-		if prev.State == DisplayPaymentRequired && prev.PlateNumber != "" && prev.PlateNumber != TestPlate {
+	default:
+		ended := next.State == DisplayIdle && (prev.State == DisplayPaymentRequired || prev.unpaid)
+		if (ended || prev.State == DisplayNoSession) && prev.PlateNumber != "" && prev.PlateNumber != TestPlate {
 			if d.endedUnpaid[camID] == nil {
 				d.endedUnpaid[camID] = map[string]time.Time{}
 			}
@@ -197,6 +209,19 @@ func (d *DisplayService) EndedUnpaid(cam *domain.Camera, plate string) bool {
 	return ok && time.Since(at) <= endedUnpaidTTL
 }
 
+// SeenInFront: plate, or a misread of it, was read at this lane and no car has
+// been let out since, so it stands in front of the car whose QR is up now.
+func (d *DisplayService) SeenInFront(cam *domain.Camera, plate string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for p, at := range d.endedUnpaid[cam.ID] {
+		if time.Since(at) <= endedUnpaidTTL && similarPlates(p, plate) {
+			return true
+		}
+	}
+	return false
+}
+
 // ForgetEndedUnpaid: the operator let a car out, the lane moved on.
 func (d *DisplayService) ForgetEndedUnpaid(cam *domain.Camera) {
 	d.mu.Lock()
@@ -204,7 +229,14 @@ func (d *DisplayService) ForgetEndedUnpaid(cam *domain.Camera) {
 	d.mu.Unlock()
 }
 
-// SetPaymentTimeout sets how long an unpaid payment screen stays up.
+// unpaidHoldMax: an unpaid car owns the exit lane until it pays, the camera
+// reports the lane clear or the operator opens the barrier. This is only the
+// fallback for cameras that never report a clear lane: moving on earlier would
+// let the next (free) car open the barrier for the unpaid one.
+const unpaidHoldMax = 15 * time.Minute
+
+// SetPaymentTimeout sets how long an unpaid payment screen stays up. A real
+// car's screen stays at least unpaidHold.
 func (d *DisplayService) SetPaymentTimeout(t time.Duration) {
 	if t > 0 {
 		d.paymentTimeout = t
@@ -361,6 +393,12 @@ func (d *DisplayService) Update(cam *domain.Camera, fn func(cur DisplayState) (D
 		delete(d.timers, cam.ID)
 	}
 	if after := d.idleAfter(st.State); after > 0 {
+		if st.PlateNumber != TestPlate && (st.State == DisplayPaymentRequired || st.unpaid) {
+			if st.heldSince.IsZero() {
+				st.heldSince = st.UpdatedAt
+			}
+			after = max(max(after, d.unpaidHold)-time.Since(st.heldSince), time.Millisecond)
+		}
 		camCopy := *cam
 		d.timers[cam.ID] = time.AfterFunc(after, func() {
 			d.setIfGen(&camCopy, gen, DisplayState{State: DisplayIdle})

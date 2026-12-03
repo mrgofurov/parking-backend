@@ -1,6 +1,8 @@
 package service
 
 import (
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 )
 
 type exitEnv struct {
+	db       *gorm.DB
 	repos    *repository.RepositoryContainer
 	anpr     *anprService
 	qr       QRPaymentService
@@ -58,7 +61,7 @@ func newExitEnv(t *testing.T) *exitEnv {
 	anpr := NewANPRService(cfg, repos, NewTariffService(repos.Tariff), barrierSvc, qr, display, hub).(*anprService)
 	anpr.queueNextWait = 30 * time.Millisecond
 	barrierSvc.SetOperatorOpenListener(anpr.BarrierOpenedByOperator)
-	return &exitEnv{repos: repos, anpr: anpr, qr: qr, pay: pay, display: display, cam: cam, barrier: barrier, barriers: barrierSvc}
+	return &exitEnv{db: db, repos: repos, anpr: anpr, qr: qr, pay: pay, display: display, cam: cam, barrier: barrier, barriers: barrierSvc}
 }
 
 // parked creates an active session that entered `ago` before now.
@@ -537,4 +540,381 @@ func TestExitQueueLatePaymentAfterManualOpenKeepsBarrierClosed(t *testing.T) {
 	if br, _ := e.repos.Barrier.GetByID(e.barrier.ID); br.Status == domain.BarrierOpen {
 		t.Fatal("barrier opened for unpaid B")
 	}
+}
+
+func (e *exitEnv) barrierStatus(t *testing.T) domain.BarrierStatus {
+	t.Helper()
+	b, err := e.repos.Barrier.GetByID(e.barrier.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Status
+}
+
+// The QR screen timeout does not mean the car left: a free car waiting behind
+// must not open the barrier for the unpaid one.
+func TestExitQueuePaymentTimeoutKeepsLaneHeld(t *testing.T) {
+	e := newExitEnv(t)
+	e.display.SetPaymentTimeout(40 * time.Millisecond)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01C333CC", 5*time.Minute)
+
+	e.read(t, "01A111AA")
+	stA := e.screen(t, DisplayPaymentRequired, "01A111AA")
+	e.read(t, "01C333CC") // queued
+	e.stays(t, DisplayPaymentRequired, "01A111AA")
+	if e.barrierStatus(t) == domain.BarrierOpen {
+		t.Fatal("barrier opened for unpaid A")
+	}
+
+	e.mockPay(t, stA)
+	e.screen(t, DisplayPaid, "01A111AA")
+	e.screen(t, DisplayFree, "01C333CC")
+}
+
+// B pays at the cashier while still parked and A's QR is up. The operator
+// opens the barrier for A: A's screen goes, the queue moves on, and B is let
+// out when it drives up (not ignored as "just left").
+func TestExitQueueManualOpenIgnoresPaidCarStillParked(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	b := e.parked(t, "01B222BB", 2*time.Hour)
+	e.parked(t, "01D444DD", 2*time.Hour)
+
+	e.read(t, "01A111AA")
+	e.screen(t, DisplayPaymentRequired, "01A111AA")
+	e.read(t, "01D444DD") // queued
+	if _, err := e.pay.CompleteSessionPayment(b.ID, CompletePaymentInput{Amount: 10000, Method: domain.PaymentCash, OperatorName: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.barriers.OpenByOperator(e.barrier.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	stD := e.screen(t, DisplayPaymentRequired, "01D444DD")
+
+	if res := e.read(t, "01B222BB"); !res.Queued {
+		t.Fatalf("paid B was not queued: %+v", res)
+	}
+	e.mockPay(t, stD)
+	e.screen(t, DisplayPaid, "01B222BB")
+}
+
+// A misread of the car in front is not a car of its own.
+func TestExitQueueMisreadOfFrontCarIsNotQueued(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.read(t, "01A111AA")
+	stA := e.screen(t, DisplayPaymentRequired, "01A111AA")
+
+	for _, misread := range []string{"01A111AB", "01A11AA", "1A1111AA"} {
+		if res := e.read(t, misread); res.Queued || !res.Ignored {
+			t.Fatalf("misread %s: %+v", misread, res)
+		}
+	}
+	e.mockPay(t, stA)
+	e.screen(t, DisplayPaid, "01A111AA")
+	e.stays(t, DisplayPaid, "01A111AA")
+}
+
+// Real cars whose plate looks like the one in front (fleet cars) are queued:
+// one still has its session, the other paid at the cashier a while ago.
+func TestExitQueueSimilarPlateOfRealCarIsQueued(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01A112AA", 2*time.Hour)
+	paid := e.parked(t, "01A113AA", 2*time.Hour)
+	left := time.Now().Add(-5 * time.Minute)
+	paid.Status, paid.ExitTime = domain.SessionCompleted, &left
+	if err := e.repos.ParkingSession.Update(paid); err != nil {
+		t.Fatal(err)
+	}
+
+	e.read(t, "01A111AA")
+	e.screen(t, DisplayPaymentRequired, "01A111AA")
+	for _, plate := range []string{"01A112AA", "01A113AA"} {
+		if res := e.read(t, plate); !res.Queued {
+			t.Fatalf("%s was not queued: %+v", plate, res)
+		}
+	}
+}
+
+// flakySessions fails the first n calls of Update / FindActiveByPlate for one plate.
+type flakySessions struct {
+	repository.ParkingSessionRepository
+	mu              sync.Mutex
+	plate           string
+	updates, lookup int
+}
+
+var errFlaky = errors.New("db down")
+
+func (f *flakySessions) fail(plate string, n *int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if plate != f.plate || *n <= 0 {
+		return false
+	}
+	*n--
+	return true
+}
+
+func (f *flakySessions) Update(s *domain.ParkingSession) error {
+	if f.fail(s.PlateNumber, &f.updates) {
+		return errFlaky
+	}
+	return f.ParkingSessionRepository.Update(s)
+}
+
+func (f *flakySessions) FindActiveByPlate(plate string) (*domain.ParkingSession, error) {
+	if f.fail(plate, &f.lookup) {
+		return nil, errFlaky
+	}
+	return f.ParkingSessionRepository.FindActiveByPlate(plate)
+}
+
+// queuedBehindPaying: A pays with C (free) and D waiting; C's DB calls fail.
+func (e *exitEnv) queuedBehindPaying(t *testing.T, updates, lookup int) {
+	t.Helper()
+	flaky := &flakySessions{ParkingSessionRepository: e.repos.ParkingSession, plate: "01C333CC"}
+	e.repos.ParkingSession = flaky
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01C333CC", 5*time.Minute)
+	e.parked(t, "01D444DD", 2*time.Hour)
+	e.read(t, "01A111AA")
+	stA := e.screen(t, DisplayPaymentRequired, "01A111AA")
+	e.read(t, "01C333CC")
+	e.read(t, "01D444DD")
+	flaky.mu.Lock()
+	flaky.updates, flaky.lookup = updates, lookup
+	flaky.mu.Unlock()
+	e.mockPay(t, stA)
+}
+
+// A queued car whose turn fails on the database keeps its place.
+func TestExitQueueErrorKeepsCarAtFront(t *testing.T) {
+	for name, n := range map[string][2]int{"save": {2, 0}, "lookup": {0, 2}} {
+		t.Run(name, func(t *testing.T) {
+			e := newExitEnv(t)
+			e.queuedBehindPaying(t, n[0], n[1])
+			e.screen(t, DisplayFree, "01C333CC")
+			e.screen(t, DisplayPaymentRequired, "01D444DD")
+		})
+	}
+}
+
+// Every try fails: the driver is sent to the operator and the free car behind
+// doesn't open the barrier. A new read of the car starts over.
+func TestExitQueueErrorGivesUpWithLaneHeld(t *testing.T) {
+	e := newExitEnv(t)
+	e.anpr.queueNextWait = 5 * time.Millisecond
+	e.queuedBehindPaying(t, exitQueueRetries+1, 0)
+	e.screen(t, DisplayError, "01C333CC")
+	e.stays(t, DisplayError, "01C333CC")
+
+	e.anpr.recentEvents = map[string]time.Time{}
+	e.read(t, "01C333CC")
+	e.screen(t, DisplayPaymentRequired, "01D444DD")
+}
+
+// A camera that never reports a clear lane: the fallback moves the queue on,
+// and renewing the expired QR does not start it again.
+func TestExitQueueUnpaidHoldFallback(t *testing.T) {
+	e := newExitEnv(t)
+	e.display.SetPaymentTimeout(time.Millisecond)
+	e.display.unpaidHold = 300 * time.Millisecond
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 2*time.Hour)
+	start := time.Now()
+	e.read(t, "01A111AA")
+	stA := e.screen(t, DisplayPaymentRequired, "01A111AA")
+	e.read(t, "01B222BB") // queued
+
+	time.Sleep(150 * time.Millisecond)
+	old, _ := e.repos.PaymentRequest.GetByID(*stA.PaymentRequestID)
+	if _, err := e.repos.PaymentRequest.MarkStatus(old.ID, domain.PaymentRequestPending, domain.PaymentRequestExpired); err != nil {
+		t.Fatal(err)
+	}
+	e.qr.(*qrPaymentService).reissueIfDisplayed(old)
+	if now := e.display.Get(e.cam); now.PlateNumber != "01A111AA" || *now.PaymentRequestID == old.ID {
+		t.Fatalf("A's QR was not renewed: %+v", now)
+	}
+	e.display.mu.Lock()
+	since := e.display.states[e.cam.ID].heldSince
+	e.display.mu.Unlock()
+	if since.Sub(start) > 140*time.Millisecond {
+		t.Fatal("renewing the QR restarted the hold")
+	}
+	e.screen(t, DisplayPaymentRequired, "01B222BB")
+}
+
+// The unpaid car's error screen (QR could not be renewed, wrong sum) holds the
+// lane like its QR; the error after a payment stays short.
+func TestUnpaidErrorScreenHoldsLane(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.read(t, "01A111AA")
+	st := e.screen(t, DisplayPaymentRequired, "01A111AA")
+	pr, _ := e.repos.PaymentRequest.GetByID(*st.PaymentRequestID)
+	e.qr.(*qrPaymentService).showError(pr, "xato")
+	if got := e.display.Get(e.cam); got.State != DisplayError || !got.unpaid || got.heldSince.IsZero() {
+		t.Fatalf("error screen of an unpaid car: %+v", got)
+	}
+	// An old bill checked later, the car long gone: the lane is not held.
+	e.display.Set(e.cam, DisplayState{State: DisplayIdle})
+	e.qr.(*qrPaymentService).showError(pr, "xato")
+	if got := e.display.Get(e.cam); got.State != DisplayError || got.unpaid {
+		t.Fatalf("error screen on an empty lane: %+v", got)
+	}
+	e.display.Set(e.cam, DisplayState{State: DisplayError, PlateNumber: "01A111AA"})
+	if got := e.display.Get(e.cam); !got.heldSince.IsZero() {
+		t.Fatal("a paid car's error screen must keep its short timer")
+	}
+}
+
+// A's own screen ended while it stood there, B's QR is up, A pays cash: the
+// operator lets A out by hand and B keeps its QR.
+func TestExitQueueManualOpenLetsOutFrontCarPaidInCash(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 2*time.Hour)
+	e.read(t, "01A111AA")
+	e.screen(t, DisplayPaymentRequired, "01A111AA")
+	if _, err := e.anpr.LaneClear(e.cam.Code); err != nil {
+		t.Fatal(err)
+	}
+	e.read(t, "01B222BB")
+	e.screen(t, DisplayPaymentRequired, "01B222BB")
+	if _, err := e.pay.CompleteSessionPayment(a.ID, CompletePaymentInput{Amount: 10000, Method: domain.PaymentCash, OperatorName: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.barriers.OpenByOperator(e.barrier.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.stays(t, DisplayPaymentRequired, "01B222BB")
+}
+
+func TestSimilarPlates(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"01A111AA", "01A111AB", true},
+		{"01A111AA", "A111AA", true},    // region lost
+		{"01A111AA", "01A1111AA", true}, // extra character
+		{"01A111AA", "01A222AA", false},
+		{"01A111AA", "01B222BB", false},
+		{"01A111AA", "?", false},
+	} {
+		if got := similarPlates(c.a, c.b); got != c.want {
+			t.Errorf("similarPlates(%s, %s) = %v", c.a, c.b, got)
+		}
+	}
+}
+
+// The operator lets a car out by hand while its failed turn waits for a retry:
+// the retry must not open the barrier again for the car behind.
+func TestExitQueueManualOpenDuringRetryDropsCar(t *testing.T) {
+	e := newExitEnv(t)
+	e.anpr.queueNextWait = 150 * time.Millisecond
+	e.queuedBehindPaying(t, 1, 0)
+	e.waitFailed(t, "01C333CC")
+	if err := e.barriers.OpenByOperator(e.barrier.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.screen(t, DisplayPaymentRequired, "01D444DD")
+	if s, err := e.repos.ParkingSession.FindActiveByPlate("01C333CC"); err != nil || s == nil {
+		t.Fatal("C got another turn")
+	}
+}
+
+// Same, but the cashier takes its money and that opens the barrier.
+func TestExitQueuePaymentDuringRetryOpensOnce(t *testing.T) {
+	e := newExitEnv(t)
+	e.anpr.queueNextWait = 150 * time.Millisecond
+	e.queuedBehindPaying(t, 1, 0)
+	e.waitFailed(t, "01C333CC")
+	c, _ := e.repos.ParkingSession.FindActiveByPlate("01C333CC")
+	if _, err := e.pay.CompleteSessionPayment(c.ID, CompletePaymentInput{Amount: 1000, Method: domain.PaymentCash, OperatorName: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.repos.Barrier.UpdateStatus(e.barrier.ID, domain.BarrierClosed); err != nil {
+		t.Fatal(err)
+	}
+	e.screen(t, DisplayPaymentRequired, "01D444DD")
+	if e.barrierStatus(t) == domain.BarrierOpen {
+		t.Fatal("barrier opened a second time, for unpaid D")
+	}
+}
+
+// waitFailed waits until plate is back at the front after a failed turn.
+func (e *exitEnv) waitFailed(t *testing.T, plate string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		e.anpr.queueMu.Lock()
+		q := e.anpr.exitLanes[e.cam.ID].queue
+		ok := len(q) > 0 && q[0].plate == plate && q[0].failed > 0
+		e.anpr.queueMu.Unlock()
+		if ok {
+			return
+		}
+	}
+	t.Fatalf("%s has no failed turn", plate)
+}
+
+// After the last retry the car pays in cash: its error screen goes and the
+// next car follows.
+func TestExitQueueCashAfterGivingUpFreesLane(t *testing.T) {
+	e := newExitEnv(t)
+	e.anpr.queueNextWait = 5 * time.Millisecond
+	e.queuedBehindPaying(t, exitQueueRetries+1, 0)
+	e.screen(t, DisplayError, "01C333CC")
+	c, _ := e.repos.ParkingSession.FindActiveByPlate("01C333CC")
+	if _, err := e.pay.CompleteSessionPayment(c.ID, CompletePaymentInput{Amount: 1000, Method: domain.PaymentCash, OperatorName: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	e.screen(t, DisplayPaymentRequired, "01D444DD")
+}
+
+// A car with a held payment is real even if its plate looks like the one in front.
+func TestExitQueueSimilarPlateWithHeldPaymentIsQueued(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	b := e.parked(t, "01A112AA", 2*time.Hour)
+	e.read(t, "01A111AA")
+	e.screen(t, DisplayPaymentRequired, "01A111AA")
+	if _, err := e.pay.CompleteSessionPayment(b.ID, CompletePaymentInput{Amount: 10000, Method: domain.PaymentCash, OperatorName: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	if res := e.read(t, "01A112AA"); !res.Queued {
+		t.Fatalf("paid car dropped as a misread: %+v", res)
+	}
+}
+
+// Paid while queued, then waited longer than the exit grace: still let out.
+func TestExitQueuePaidCarOutwaitsGrace(t *testing.T) {
+	e := newExitEnv(t)
+	b := e.parked(t, "01B222BB", 2*time.Hour)
+	paidAt := time.Now().Add(-19 * time.Minute)
+	b.Status, b.ExitTime, b.UpdatedAt = domain.SessionCompleted, &paidAt, paidAt
+	if err := e.repos.ParkingSession.Update(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Model(b).UpdateColumn("updated_at", paidAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	el := e.anpr.exitLaneFor(e.cam.ID)
+	el.queue = []queuedExit{{plate: "01B222BB", readAt: time.Now().Add(-20 * time.Minute), hadActive: true}}
+	e.anpr.scheduleDrain(e.cam.ID, 0)
+	e.screen(t, DisplayPaid, "01B222BB")
+}
+
+// A live read that fails on the database is not resent by capture-service.
+func TestExitLiveReadErrorIsRetried(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01C333CC", 5*time.Minute)
+	e.repos.ParkingSession = &flakySessions{ParkingSessionRepository: e.repos.ParkingSession, plate: "01C333CC", updates: 1}
+	if _, err := e.anpr.ProcessEvent(&ANPREventRequest{PlateNumber: "01C333CC", CameraID: e.cam.Code, Confidence: 95}); err == nil {
+		t.Fatal("want the database error")
+	}
+	e.screen(t, DisplayFree, "01C333CC")
 }

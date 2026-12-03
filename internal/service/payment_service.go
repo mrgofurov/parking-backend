@@ -173,6 +173,8 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 			exitCam = cam
 			barrierID = cam.BarrierID
 		}
+	} else if cam := s.exitShowing(session); cam != nil {
+		exitCam, barrierID = cam, cam.BarrierID
 	}
 	// Another known car stands at this exit with its own unpaid QR (this car
 	// is queued behind it, already gone, or still parked): opening now would
@@ -288,6 +290,24 @@ func generateReceiptNumber() string {
 	_, _ = rand.Read(b)
 	randHex := strings.ToUpper(hex.EncodeToString(b))
 	return fmt.Sprintf("RCP-%s-%s", dateStr, randHex)
+}
+
+// exitShowing finds the exit lane whose screen waits for this car, for a
+// session on which the exit could not be saved (see anprService.retryQueued).
+func (s *paymentService) exitShowing(session *domain.ParkingSession) *domain.Camera {
+	if s.display == nil {
+		return nil
+	}
+	cams, err := s.repos.Camera.ListByBranch(session.BranchID)
+	if err != nil {
+		return nil
+	}
+	for i := range cams {
+		if cams[i].Direction == domain.DirectionExit && s.display.BlockedBy(&cams[i]) == session.PlateNumber {
+			return &cams[i]
+		}
+	}
+	return nil
 }
 
 // exitBlockedByOther returns the plate of another known car whose unpaid QR
