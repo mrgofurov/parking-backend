@@ -211,9 +211,10 @@ func (s *anprService) scheduleDrain(camID uuid.UUID, delay time.Duration) {
 // laneFreed is the DisplayService hook: the screen that held the lane ended.
 // Runs while callers may hold locks: only queueMu and timers here.
 func (s *anprService) laneFreed(cam domain.Camera, prev, next DisplayState) {
-	// Paid and let out: a second read of it must not get a turn of its own,
-	// that would reopen the barrier for the car behind.
-	if next.State == DisplayPaid {
+	// Paid and let out, or at the barrier with the lane its own: a second read
+	// of it must not get a turn too, that would reopen the barrier for the car
+	// behind.
+	if next.State == DisplayPaid || next.stuck {
 		s.queueMu.Lock()
 		if el, ok := s.exitLanes[cam.ID]; ok {
 			for i, q := range el.queue {
@@ -226,10 +227,10 @@ func (s *anprService) laneFreed(cam domain.Camera, prev, next DisplayState) {
 		s.queueMu.Unlock()
 	}
 
-	// A payment of another car replaced the QR of the car standing at the
+	// A payment of another car replaced the screen of the car standing at the
 	// barrier. That car is still there and capture-service won't read it
 	// again: put it back at the front (its QR keeps its amount).
-	if (next.State == DisplayPaid || next.State == DisplayFree) && prev.State == DisplayPaymentRequired &&
+	if (next.State == DisplayPaid || next.State == DisplayFree || next.stuck) && prev.atBarrier() &&
 		prev.PlateNumber != "" && prev.PlateNumber != next.PlateNumber {
 		s.queueMu.Lock()
 		el, ok := s.exitLanes[cam.ID]
@@ -402,9 +403,10 @@ func (s *anprService) BarrierOpenedByOperator(barrier domain.Barrier) {
 		// the operator is letting that paid car out — the car whose QR is up
 		// has not moved. A paid car not seen here is still parked: it keeps
 		// its mark and is let out when it drives up.
+		front := s.display.BlockedBy(cam)
 		released := ""
 		for _, paid := range s.display.HeldPayments(cam) {
-			if !s.isQueued(cam.ID, paid) && s.display.SeenInFront(cam, paid) {
+			if paid != front && !s.isQueued(cam.ID, paid) && s.display.SeenInFront(cam, paid) {
 				released = paid
 				break
 			}
@@ -415,6 +417,7 @@ func (s *anprService) BarrierOpenedByOperator(barrier domain.Barrier) {
 			log.Printf("[ANPR] %s: shlagbaum qo'lda ochildi — to'langan %s chiqarildi, ekran o'zgarmadi\n", cam.Code, released)
 			continue
 		}
+		s.display.ForgetHeldPayment(cam, front) // its barrier had failed
 		if s.display.ClearWaiting(cam) {
 			log.Printf("[ANPR] %s: shlagbaum qo'lda ochildi — oldingi mashina o'tdi deb hisoblandi\n", cam.Code)
 		} else {

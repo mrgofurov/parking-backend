@@ -49,6 +49,9 @@ type DisplayState struct {
 	// unpaid: an ERROR screen of a car that has not paid. It holds the lane
 	// as long as its QR would.
 	unpaid bool
+	// stuck: an ERROR screen of a car that owes nothing and is still at the
+	// barrier, which failed to open. It holds the lane for stuckHoldMax.
+	stuck bool
 	// heldSince: when the car was last read. Kept when only its QR is renewed,
 	// so renewing can't hold the lane for ever.
 	heldSince time.Time
@@ -64,12 +67,13 @@ type DisplayService struct {
 	states map[uuid.UUID]*DisplayState
 	timers map[uuid.UUID]*time.Timer
 	gen    map[uuid.UUID]uint64 // bumped on every Set: which screen a timer belongs to
-	// heldPaid: a car paid at the cashier while another car's QR was up, so
-	// the barrier was kept closed (see PaymentService). Per lane.
+	// heldPaid: a car that owes nothing but was not let out: it paid at the
+	// cashier while another car's QR was up, so the barrier was kept closed
+	// (see PaymentService), or the barrier failed to open. Per lane.
 	heldPaid map[uuid.UUID]map[string]time.Time
 	// endedUnpaid: cars whose QR screen ended without payment (timeout, lane
-	// clear) or whose plate was unknown (maybe a misread). Such a car may
-	// still stand at the barrier and pay. Per lane.
+	// clear), whose barrier failed, or whose plate was unknown (maybe a
+	// misread). Such a car may still stand at the barrier. Per lane.
 	endedUnpaid map[uuid.UUID]map[string]time.Time
 	// outbox keeps WS frames in the order states were set without holding
 	// d.mu while the hub channel may be full.
@@ -79,7 +83,8 @@ type DisplayService struct {
 	// unpaidHold: the same for a real car at the exit, see unpaidHoldMax
 	unpaidHold time.Duration
 	// onLaneFree is called when a lane stops being blocked by the car in
-	// front of it, so cars read behind it can be handled.
+	// front of it, so cars read behind it can be handled, and when a stuck car
+	// takes the lane, maybe from a car that must wait again.
 	onLaneFree func(cam domain.Camera, prev, next DisplayState)
 }
 
@@ -114,8 +119,8 @@ func NewDisplayService(hub *WebSocketHub, newLEDDriver func(addr string) ledscre
 // "paid, waiting for the barrier".
 const heldPaymentTTL = 10 * time.Minute
 
-// NoteHeldPayment records that plate paid but its barrier was kept closed
-// because another car's QR was up at this lane.
+// NoteHeldPayment records that plate owes nothing but was not let out: another
+// car's QR was up at this lane, or the barrier failed to open.
 func (d *DisplayService) NoteHeldPayment(cam *domain.Camera, plate string) {
 	if cam == nil {
 		return
@@ -187,7 +192,7 @@ func (d *DisplayService) noteScreenChangeLocked(camID uuid.UUID, prev, next Disp
 	case DisplayPaid, DisplayFree:
 		delete(d.endedUnpaid, camID) // the barrier opened: the lane moved on
 	default:
-		ended := next.State == DisplayIdle && (prev.State == DisplayPaymentRequired || prev.unpaid)
+		ended := next.State == DisplayIdle && prev.atBarrier()
 		if (ended || prev.State == DisplayNoSession) && prev.PlateNumber != "" && prev.PlateNumber != TestPlate {
 			if d.endedUnpaid[camID] == nil {
 				d.endedUnpaid[camID] = map[string]time.Time{}
@@ -235,6 +240,11 @@ func (d *DisplayService) ForgetEndedUnpaid(cam *domain.Camera) {
 // let the next (free) car open the barrier for the unpaid one.
 const unpaidHoldMax = 15 * time.Minute
 
+// stuckHoldMax: how long a car that owes nothing keeps the lane when its
+// barrier failed. Short: no money is at risk, and with barrier control down the
+// operator lets cars out with the remote, which the backend never hears about.
+const stuckHoldMax = 2 * time.Minute
+
 // SetPaymentTimeout sets how long an unpaid payment screen stays up. A real
 // car's screen stays at least unpaidHold.
 func (d *DisplayService) SetPaymentTimeout(t time.Duration) {
@@ -251,6 +261,11 @@ func (d *DisplayService) SetOnLaneFree(fn func(cam domain.Camera, prev, next Dis
 	d.mu.Lock()
 	d.onLaneFree = fn
 	d.mu.Unlock()
+}
+
+// atBarrier: the screen of a real car that has not been let out.
+func (st DisplayState) atBarrier() bool {
+	return st.State == DisplayPaymentRequired || st.unpaid || st.stuck
 }
 
 // isBusy: the monitor is waiting for the car in front of the barrier.
@@ -399,6 +414,9 @@ func (d *DisplayService) Update(cam *domain.Camera, fn func(cur DisplayState) (D
 			}
 			after = max(max(after, d.unpaidHold)-time.Since(st.heldSince), time.Millisecond)
 		}
+		if st.stuck {
+			after = stuckHoldMax
+		}
 		camCopy := *cam
 		d.timers[cam.ID] = time.AfterFunc(after, func() {
 			d.setIfGen(&camCopy, gen, DisplayState{State: DisplayIdle})
@@ -417,8 +435,8 @@ func (d *DisplayService) Update(cam *domain.Camera, fn func(cur DisplayState) (D
 	}
 	d.mu.Unlock()
 
-	if freed && hook != nil {
-		hook(*cam, *prev, st)
+	if (freed || st.stuck) && hook != nil {
+		hook(*cam, cur, st)
 	}
 	return true
 }

@@ -195,7 +195,7 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 	// Except when this car's own QR screen ended unpaid (timeout, lane clear)
 	// and it now pays that QR: it is the one at the barrier, the car with the
 	// QR on the monitor stands behind it and gets its screen back.
-	inFront := blocker != "" && in.PaymentRequestID != nil && s.display.EndedUnpaid(lane, session.PlateNumber)
+	inFront := in.PaymentRequestID != nil && s.display.EndedUnpaid(exitCam, session.PlateNumber)
 	if blocker != "" && !inFront {
 		hold()
 		return payment, nil
@@ -203,10 +203,6 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 
 	reason := fmt.Sprintf("To'lov qilindi (%.0f UZS, %s): %s", in.Amount, in.Method, session.PlateNumber)
 	barrierErr := s.barrierSvc.OpenForLane(session.BranchID, domain.DirectionExit, barrierID, reason)
-	if barrierErr != nil && inFront {
-		hold() // keep the other car's QR; the operator lets this one out
-		return payment, nil
-	}
 
 	if exitCam != nil && s.display != nil {
 		msg := "To'lov muvaffaqiyatli amalga oshirildi. Yo'lingiz ochiq!"
@@ -214,8 +210,9 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 		if barrierErr != nil {
 			msg = "To'lov qabul qilindi. Shlagbaum ochilmadi — operatorga murojaat qiling."
 			state = DisplayError
+			s.display.NoteHeldPayment(exitCam, session.PlateNumber)
 		}
-		s.display.Set(exitCam, DisplayState{
+		st := DisplayState{
 			State:          state,
 			PlateNumber:    session.PlateNumber,
 			EntryTime:      &session.EntryTime,
@@ -225,6 +222,18 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 			DiscountAmount: session.DiscountAmount,
 			Amount:         in.Amount,
 			Message:        msg,
+		}
+		s.display.Update(exitCam, func(cur DisplayState) (DisplayState, bool) {
+			if barrierErr != nil {
+				// Still at the barrier: it keeps the lane, and a car behind it
+				// whose QR was up waits again. Otherwise it drove away before it
+				// was paid for and must not take the lane from another car.
+				if blocks(&cur) && cur.PlateNumber != session.PlateNumber && !inFront {
+					return st, false
+				}
+				st.stuck = inFront || blocks(&cur)
+			}
+			return st, true
 		})
 	}
 
