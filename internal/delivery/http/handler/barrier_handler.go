@@ -43,7 +43,7 @@ func (h *BarrierHandler) OpenBarrier(c *fiber.Ctx) error {
 		req.Reason = "Operator tomonidan majburiy ochildi"
 	}
 
-	if err := h.barrierSvc.OpenBarrier(id, req.Reason); err != nil {
+	if err := h.barrierSvc.OpenByOperator(id, req.Reason); err != nil {
 		return response.Error(c, fiber.StatusBadGateway, err.Error())
 	}
 

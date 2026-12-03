@@ -44,6 +44,9 @@ func main() {
 	qrSvc := service.NewQRPaymentService(cfg, repos, paymentSvc, displaySvc)
 	clickSvc := service.NewClickService(cfg, repos, qrSvc)
 	anprSvc := service.NewANPRService(cfg, repos, tariffSvc, barrierSvc, qrSvc, displaySvc, wsHub)
+	// A manual open of an exit barrier lets the car in front through: the
+	// exit lane queue moves on.
+	barrierSvc.SetOperatorOpenListener(anprSvc.BarrierOpenedByOperator)
 	reportSvc := service.NewReportService(repos)
 
 	// Background watcher for Munis QR payments and payment request expiry

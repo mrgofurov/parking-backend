@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -69,6 +71,8 @@ type UpdateBranchDTO struct {
 	Name        string `json:"name"`
 	Address     string `json:"address"`
 	TotalSpaces int    `json:"total_spaces"`
+	// OperatorPhone: nil = leave as is, "" = remove.
+	OperatorPhone *string `json:"operator_phone"`
 }
 
 func (h *ReportHandler) UpdateBranchSettings(c *fiber.Ctx) error {
@@ -90,6 +94,13 @@ func (h *ReportHandler) UpdateBranchSettings(c *fiber.Ctx) error {
 	}
 	if dto.TotalSpaces > 0 {
 		branch.TotalSpaces = dto.TotalSpaces
+	}
+	if dto.OperatorPhone != nil {
+		phone, err := cleanOperatorPhone(*dto.OperatorPhone)
+		if err != nil {
+			return response.Error(c, fiber.StatusBadRequest, err.Error())
+		}
+		branch.OperatorPhone = phone
 	}
 
 	if err := h.branchRepo.Update(branch); err != nil {
@@ -127,6 +138,8 @@ type CreateBranchDTO struct {
 	Name        string `json:"name"`
 	Address     string `json:"address"`
 	TotalSpaces int    `json:"total_spaces"`
+	// OperatorPhone: shown on the exit monitor; nil or "" = none.
+	OperatorPhone *string `json:"operator_phone"`
 }
 
 func (h *ReportHandler) CreateBranch(c *fiber.Ctx) error {
@@ -143,14 +156,22 @@ func (h *ReportHandler) CreateBranch(c *fiber.Ctx) error {
 	if spaces <= 0 {
 		spaces = 100
 	}
+	var phone string
+	if dto.OperatorPhone != nil {
+		var err error
+		if phone, err = cleanOperatorPhone(*dto.OperatorPhone); err != nil {
+			return response.Error(c, fiber.StatusBadRequest, err.Error())
+		}
+	}
 
 	branch := &domain.Branch{
-		ID:          uuid.New(),
-		Name:        dto.Name,
-		Address:     dto.Address,
-		TotalSpaces: spaces,
-		CreatedAt:   time.Now(),
-		UpdatedAt:   time.Now(),
+		ID:            uuid.New(),
+		Name:          dto.Name,
+		Address:       dto.Address,
+		TotalSpaces:   spaces,
+		OperatorPhone: phone,
+		CreatedAt:     time.Now(),
+		UpdatedAt:     time.Now(),
 	}
 
 	if err := h.branchRepo.Create(branch); err != nil {
@@ -185,6 +206,13 @@ func (h *ReportHandler) UpdateBranch(c *fiber.Ctx) error {
 	if dto.TotalSpaces > 0 {
 		branch.TotalSpaces = dto.TotalSpaces
 	}
+	if dto.OperatorPhone != nil {
+		phone, err := cleanOperatorPhone(*dto.OperatorPhone)
+		if err != nil {
+			return response.Error(c, fiber.StatusBadRequest, err.Error())
+		}
+		branch.OperatorPhone = phone
+	}
 	branch.UpdatedAt = time.Now()
 
 	if err := h.branchRepo.Update(branch); err != nil {
@@ -211,4 +239,27 @@ func (h *ReportHandler) DeleteBranch(c *fiber.Ctx) error {
 	}
 
 	return response.Success(c, nil, "Filial o'chirildi")
+}
+
+// cleanOperatorPhone trims the phone shown on the exit monitor and rejects
+// anything that is not a phone number (digits, spaces, + ( ) -).
+func cleanOperatorPhone(raw string) (string, error) {
+	phone := strings.Join(strings.Fields(raw), " ")
+	if phone == "" {
+		return "", nil
+	}
+	digits := 0
+	for _, r := range phone {
+		switch {
+		case r >= '0' && r <= '9':
+			digits++
+		case strings.ContainsRune(" +()-", r):
+		default:
+			return "", errors.New("Telefon raqamida faqat raqamlar, bo'sh joy va + ( ) - bo'lishi mumkin")
+		}
+	}
+	if digits < 3 || len(phone) > 32 {
+		return "", errors.New("Telefon raqami noto'g'ri")
+	}
+	return phone, nil
 }

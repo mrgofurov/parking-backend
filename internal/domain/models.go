@@ -62,8 +62,11 @@ type Branch struct {
 	Address        string    `json:"address"`
 	TotalSpaces    int       `gorm:"default:100" json:"total_spaces"`
 	OccupiedSpaces int       `gorm:"default:0" json:"occupied_spaces"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	// OperatorPhone is shown on the exit monitor when a car's entry is not
+	// found ("call the operator"). Empty = not shown.
+	OperatorPhone string    `json:"operator_phone"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 type DirectionType string

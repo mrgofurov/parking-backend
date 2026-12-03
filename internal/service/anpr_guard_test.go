@@ -56,7 +56,16 @@ func TestPaymentScreenTimeout(t *testing.T) {
 	if d.idleAfter(DisplayPaymentRequired) != 2*time.Minute {
 		t.Fatal("payment timeout not applied")
 	}
-	if d.idleAfter(DisplayPaid) != 10*time.Second || d.idleAfter(DisplayWelcome) != 15*time.Second {
+	if d.idleAfter(DisplayPaid) != 5*time.Second || d.idleAfter(DisplayWelcome) != 15*time.Second {
 		t.Fatal("other states keep their timers")
+	}
+}
+
+// The "entry not recorded" screen must not hold the lane for long: the cars
+// behind wait while it is up.
+func TestNoSessionScreenIsShort(t *testing.T) {
+	d := NewDisplayService(nil, nil)
+	if got := d.idleAfter(DisplayNoSession); got <= 0 || got > 10*time.Second {
+		t.Fatalf("NO_SESSION stays %v, want at most 10s", got)
 	}
 }

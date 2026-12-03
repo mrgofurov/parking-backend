@@ -331,7 +331,9 @@ func (s *qrPaymentService) showError(pr *domain.PaymentRequest, msg string) {
 	if err != nil {
 		return
 	}
-	s.display.Set(cam, DisplayState{State: DisplayError, PlateNumber: pr.PlateNumber, Amount: pr.Amount, Message: msg})
+	// Not over another car's screen: that car stands at the barrier now.
+	s.display.SetIf(cam, func(cur DisplayState) bool { return !blocks(&cur) || cur.PlateNumber == pr.PlateNumber },
+		DisplayState{State: DisplayError, PlateNumber: pr.PlateNumber, Amount: pr.Amount, Message: msg})
 }
 
 func (s *qrPaymentService) Check(id uuid.UUID) (*domain.PaymentRequest, error) {
@@ -413,6 +415,11 @@ func (s *qrPaymentService) IssueTest(cam *domain.Camera, amount float64, operato
 	if cam == nil || cam.Direction != domain.DirectionExit {
 		return nil, errors.New("sinov QR faqat chiqish kamerasi monitoriga chiqariladi")
 	}
+	if s.display != nil {
+		if p := s.display.BlockedBy(cam); p != "" {
+			return nil, fmt.Errorf("yo'lakda %s to'lovni kutmoqda — sinov QR keyinroq chiqariladi", p)
+		}
+	}
 	amount = munis.ChargedSum(amount)
 	if amount <= 0 {
 		return nil, errors.New("summa 0 dan katta bo'lishi kerak")
@@ -422,7 +429,9 @@ func (s *qrPaymentService) IssueTest(cam *domain.Camera, amount float64, operato
 		pending, _ := s.repos.PaymentRequest.GetPendingBySession(old.ID)
 		if pending != nil && time.Now().Before(pending.ExpiresAt) && pending.Amount == amount &&
 			old.ExitCameraID != nil && *old.ExitCameraID == cam.ID {
-			s.showTest(cam, old, pending)
+			if !s.showTest(cam, old, pending) {
+				return nil, errLaneBusyForTest
+			}
 			return pending, nil
 		}
 		if pending != nil {
@@ -471,15 +480,27 @@ func (s *qrPaymentService) IssueTest(cam *domain.Camera, amount float64, operato
 		return nil, err
 	}
 	log.Printf("[QRPay] Sinov QR: %s, %.0f so'm, bill=%s (%s)\n", cam.Code, amount, pr.BillNumber, operatorName)
-	s.showTest(cam, session, pr)
+	if !s.showTest(cam, session, pr) {
+		// A real car got the screen during the Munis call: withdraw the test.
+		if ok, _ := s.repos.PaymentRequest.MarkStatus(pr.ID, domain.PaymentRequestPending, domain.PaymentRequestCancelled); ok {
+			session.Status = domain.SessionCancelled
+			session.UpdatedAt = time.Now()
+			_ = s.repos.ParkingSession.Update(session)
+		}
+		return nil, errLaneBusyForTest
+	}
 	return pr, nil
 }
 
-func (s *qrPaymentService) showTest(cam *domain.Camera, session *domain.ParkingSession, pr *domain.PaymentRequest) {
+var errLaneBusyForTest = errors.New("yo'lakda mashina to'lovni kutmoqda — sinov QR keyinroq chiqariladi")
+
+// showTest puts the test QR on the lane unless a real car's screen is up
+// (checked atomically: the Munis call before it takes a while).
+func (s *qrPaymentService) showTest(cam *domain.Camera, session *domain.ParkingSession, pr *domain.PaymentRequest) bool {
 	if s.display == nil {
-		return
+		return true
 	}
-	s.display.Set(cam, DisplayState{
+	return s.display.SetIf(cam, func(cur DisplayState) bool { return !blocks(&cur) }, DisplayState{
 		State:            DisplayPaymentRequired,
 		PlateNumber:      session.PlateNumber,
 		EntryTime:        &session.EntryTime,
@@ -517,17 +538,27 @@ func (s *qrPaymentService) reissueIfDisplayed(old *domain.PaymentRequest) {
 		return
 	}
 	pr, err := s.RequestForSession(session, &cam.ID)
+	// The Munis call takes a while: apply only if the lane still shows the
+	// expired QR. Otherwise another car's screen would get this car's QR and
+	// that driver would pay this car's bill.
+	stillShown := func(cur DisplayState) bool {
+		return cur.PaymentRequestID != nil && *cur.PaymentRequestID == old.ID
+	}
 	if err != nil {
-		s.display.Set(cam, DisplayState{State: DisplayError, PlateNumber: session.PlateNumber, Amount: session.FinalFee,
-			Message: "QR muddati tugadi. Operatorga murojaat qiling."})
+		s.display.SetIf(cam, stillShown, DisplayState{State: DisplayError, PlateNumber: session.PlateNumber,
+			Amount: session.FinalFee, Message: "QR muddati tugadi. Operatorga murojaat qiling."})
 		return
 	}
-	cur := s.display.Get(cam)
-	cur.QRPayload = pr.QRPayload
-	cur.PaymentRequestID = &pr.ID
-	cur.ExpiresAt = &pr.ExpiresAt
-	cur.Amount = pr.Amount
-	s.display.Set(cam, cur)
+	s.display.Update(cam, func(cur DisplayState) (DisplayState, bool) {
+		if !stillShown(cur) {
+			return cur, false
+		}
+		cur.QRPayload = pr.QRPayload
+		cur.PaymentRequestID = &pr.ID
+		cur.ExpiresAt = &pr.ExpiresAt
+		cur.Amount = pr.Amount
+		return cur, true
+	})
 }
 
 // Run polls pending requests until ctx is cancelled.

@@ -47,7 +47,9 @@ type ANPRProcessResult struct {
 	AmountDue       float64                `json:"amount_due"`
 	PaymentRequest  *domain.PaymentRequest `json:"payment_request,omitempty"`
 	Ignored         bool                   `json:"ignored,omitempty"`
-	Message         string                 `json:"message"`
+	// Queued: another car stands at the exit; this one is handled after it.
+	Queued  bool   `json:"queued,omitempty"`
+	Message string `json:"message"`
 }
 
 type ANPRService interface {
@@ -56,6 +58,9 @@ type ANPRService interface {
 	// LaneClear: the camera sees no car any more; a payment / "no session"
 	// screen on its monitor goes back to the home screen.
 	LaneClear(idOrCode string) (bool, error)
+	// BarrierOpenedByOperator: operator opened a barrier from the panel; on
+	// an exit lane the car in front counts as gone and the queue moves on.
+	BarrierOpenedByOperator(barrier domain.Barrier)
 }
 
 type anprService struct {
@@ -73,6 +78,11 @@ type anprService struct {
 	cacheMu      sync.Mutex
 	// one event at a time per plate so two cameras / retries can't race
 	plateLocks sync.Map
+
+	// exit lane queues (see exit_queue.go)
+	queueMu       sync.Mutex
+	exitLanes     map[uuid.UUID]*exitLane
+	queueNextWait time.Duration
 }
 
 func NewANPRService(
@@ -84,17 +94,23 @@ func NewANPRService(
 	display *DisplayService,
 	hub *WebSocketHub,
 ) ANPRService {
-	return &anprService{
-		cfg:          cfg,
-		repos:        repos,
-		tariffSvc:    tariffSvc,
-		barrierSvc:   barrierSvc,
-		qrSvc:        qrSvc,
-		display:      display,
-		hub:          hub,
-		uploadDir:    cfg.UploadDir,
-		recentEvents: make(map[string]time.Time),
+	s := &anprService{
+		cfg:           cfg,
+		repos:         repos,
+		tariffSvc:     tariffSvc,
+		barrierSvc:    barrierSvc,
+		qrSvc:         qrSvc,
+		display:       display,
+		hub:           hub,
+		uploadDir:     cfg.UploadDir,
+		recentEvents:  make(map[string]time.Time),
+		exitLanes:     make(map[uuid.UUID]*exitLane),
+		queueNextWait: exitQueueNextWait,
 	}
+	if display != nil {
+		display.SetOnLaneFree(s.laneFreed)
+	}
+	return s
 }
 
 const debounceWindow = 12 * time.Second
@@ -107,6 +123,13 @@ func (s *anprService) LaneClear(idOrCode string) (bool, error) {
 	if s.display == nil {
 		return false, nil
 	}
+	// Nothing in view for a while: cars queued behind are gone too.
+	s.queueMu.Lock()
+	if el, ok := s.exitLanes[cam.ID]; ok && len(el.queue) > 0 {
+		log.Printf("[ANPR] %s: yo'lak bo'sh — navbatdagi %d mashina olib tashlandi\n", cam.Code, len(el.queue))
+		el.queue = nil
+	}
+	s.queueMu.Unlock()
 	cleared := s.display.ClearWaiting(cam)
 	if cleared {
 		log.Printf("[ANPR] %s: mashina ketdi, monitor bosh sahifaga qaytdi\n", cam.Code)
@@ -263,9 +286,23 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		}
 	}
 
-	client, _ := s.repos.Client.GetByPlate(cleanPlate)
-	if client != nil && !client.Active {
-		client = nil
+	client := s.activeClient(cleanPlate)
+
+	// Exit with a monitor: one car at a time owns the lane (exit_queue.go).
+	if direction == domain.DirectionExit && cam != nil && s.display != nil {
+		el := s.exitLaneFor(cam.ID)
+		el.mu.Lock()
+		defer el.mu.Unlock()
+		if q := s.enqueueIfBehind(el, cam, cleanPlate, snapshotPath); q != nil {
+			return q, nil
+		}
+		// Handled now (maybe taken from the head of the queue): if the lane
+		// is free afterwards, the next waiting car must follow.
+		defer func() {
+			if s.display.HeldBy(cam) == "" {
+				s.scheduleDrain(cam.ID, s.queueNextWait)
+			}
+		}()
 	}
 
 	lane := laneCtx{cam: cam, camID: camID, barrierID: barrierID, branch: branch, direction: direction}
@@ -288,6 +325,9 @@ type laneCtx struct {
 	barrierID *uuid.UUID
 	branch    *domain.Branch
 	direction domain.DirectionType
+	// fromQueue: the car waited behind another one and has not passed yet,
+	// so the reopen guard (car seen again right after its exit) is wrong.
+	fromQueue bool
 }
 
 func (s *anprService) openLane(l laneCtx, reason string) (bool, string) {
@@ -402,12 +442,15 @@ func (s *anprService) handleExit(
 		grace := time.Duration(s.cfg.ExitGraceMinutes) * time.Minute
 		if grace > 0 {
 			if recent, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-grace)); err == nil && recent != nil {
-				if s.withinReopenGuard(recent.ExitTime) {
+				// A held payment (paid while another car's QR was up) never
+				// opened the barrier: its exit time is not a real exit.
+				if !l.fromQueue && !s.display.HasHeldPayment(l.cam, plate) && s.withinReopenGuard(recent.ExitTime) {
 					// Seen again right after its exit / payment opened the barrier.
 					return &ANPRProcessResult{Session: recent, Ignored: true,
 						Message: "Avtomobil hozirgina chiqqan, shlagbaum qayta ochilmadi"}, nil
 				}
 				opened, barrierErr := s.openLane(l, "Oldindan to'langan: "+plate)
+				s.display.ForgetHeldPayment(l.cam, plate)
 				s.display.Set(l.cam, DisplayState{State: DisplayPaid, PlateNumber: plate, EntryTime: &recent.EntryTime,
 					ExitTime: recent.ExitTime, DurationMin: recent.DurationMin, Amount: recent.FinalFee,
 					Message: "To'lov qilingan. Yo'lingiz ochiq!"})

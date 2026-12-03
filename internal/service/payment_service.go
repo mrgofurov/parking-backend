@@ -174,8 +174,37 @@ func (s *paymentService) CompleteSessionPayment(sessionID uuid.UUID, in Complete
 			barrierID = cam.BarrierID
 		}
 	}
+	// Another known car stands at this exit with its own unpaid QR (this car
+	// is queued behind it, already gone, or still parked): opening now would
+	// let that car out unpaid. The money is kept and the session closed; this
+	// car is let out by the exit lane queue / grace path when its turn comes.
+	blocker, lane := s.exitBlockedByOther(session, exitCam, barrierID)
+	hold := func() {
+		s.display.NoteHeldPayment(lane, session.PlateNumber)
+		log.Printf("[Payment] %s to'landi, lekin chiqishda %s turibdi — shlagbaum ochilmadi\n", session.PlateNumber, blocker)
+		s.hub.Broadcast(WSEventPayment, payment)
+		s.hub.Broadcast(WSEventExit, session)
+		s.hub.Broadcast(WSEventBarrierHeld, map[string]interface{}{
+			"plate_number": session.PlateNumber,
+			"blocked_by":   blocker,
+			"branch_id":    session.BranchID,
+		})
+	}
+	// Except when this car's own QR screen ended unpaid (timeout, lane clear)
+	// and it now pays that QR: it is the one at the barrier, the car with the
+	// QR on the monitor stands behind it and gets its screen back.
+	inFront := blocker != "" && in.PaymentRequestID != nil && s.display.EndedUnpaid(lane, session.PlateNumber)
+	if blocker != "" && !inFront {
+		hold()
+		return payment, nil
+	}
+
 	reason := fmt.Sprintf("To'lov qilindi (%.0f UZS, %s): %s", in.Amount, in.Method, session.PlateNumber)
 	barrierErr := s.barrierSvc.OpenForLane(session.BranchID, domain.DirectionExit, barrierID, reason)
+	if barrierErr != nil && inFront {
+		hold() // keep the other car's QR; the operator lets this one out
+		return payment, nil
+	}
 
 	if exitCam != nil && s.display != nil {
 		msg := "To'lov muvaffaqiyatli amalga oshirildi. Yo'lingiz ochiq!"
@@ -259,4 +288,47 @@ func generateReceiptNumber() string {
 	_, _ = rand.Read(b)
 	randHex := strings.ToUpper(hex.EncodeToString(b))
 	return fmt.Sprintf("RCP-%s-%s", dateStr, randHex)
+}
+
+// exitBlockedByOther returns the plate of another known car whose unpaid QR
+// (or failed-barrier screen) is up at the exit lane this payment would open,
+// or "". exitCam is the lane the paying car was seen at; without one, every
+// exit lane of the branch that shares the barrier OpenForLane would pick.
+func (s *paymentService) exitBlockedByOther(session *domain.ParkingSession, exitCam *domain.Camera, barrierID *uuid.UUID) (string, *domain.Camera) {
+	if s.display == nil {
+		return "", nil
+	}
+	other := func(cam *domain.Camera) string {
+		if p := s.display.BlockedBy(cam); p != "" && p != session.PlateNumber {
+			return p
+		}
+		return ""
+	}
+	if exitCam != nil {
+		if p := other(exitCam); p != "" {
+			return p, exitCam
+		}
+		return "", nil
+	}
+	target, err := s.barrierSvc.ResolveLaneBarrier(session.BranchID, domain.DirectionExit, barrierID)
+	if err != nil || target == nil {
+		return "", nil
+	}
+	cams, err := s.repos.Camera.ListByBranch(session.BranchID)
+	if err != nil {
+		return "", nil
+	}
+	for i := range cams {
+		cam := &cams[i]
+		if cam.Direction != domain.DirectionExit {
+			continue
+		}
+		if b, err := s.barrierSvc.ResolveLaneBarrier(cam.BranchID, domain.DirectionExit, cam.BarrierID); err != nil || b == nil || b.ID != target.ID {
+			continue
+		}
+		if p := other(cam); p != "" {
+			return p, cam
+		}
+	}
+	return "", nil
 }

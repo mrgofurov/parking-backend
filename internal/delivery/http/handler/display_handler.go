@@ -29,8 +29,9 @@ func NewDisplayHandler(anprSvc service.ANPRService, display *service.DisplayServ
 
 type displayResponse struct {
 	service.DisplayState
-	BranchName string `json:"branch_name"`
-	QRMode     string `json:"qr_mode"`
+	BranchName    string `json:"branch_name"`
+	OperatorPhone string `json:"operator_phone,omitempty"`
+	QRMode        string `json:"qr_mode"`
 }
 
 // GetLaneState: GET /api/v1/display/:camera (camera UUID or code).
@@ -42,6 +43,7 @@ func (h *DisplayHandler) GetLaneState(c *fiber.Ctx) error {
 	out := displayResponse{DisplayState: h.display.Get(cam), QRMode: h.qrSvc.Mode()}
 	if b, err := h.branches.GetByID(cam.BranchID); err == nil {
 		out.BranchName = b.Name
+		out.OperatorPhone = b.OperatorPhone
 	}
 	return response.Success(c, out)
 }

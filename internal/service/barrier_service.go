@@ -46,6 +46,10 @@ type UpdateBarrierRequest = CreateBarrierRequest
 
 type BarrierService interface {
 	OpenBarrier(barrierID uuid.UUID, reason string) error
+	// OpenByOperator: a manual open from the panel. Like OpenBarrier, then
+	// tells the operator-open listener (the exit lane queue moves on).
+	OpenByOperator(barrierID uuid.UUID, reason string) error
+	SetOperatorOpenListener(fn func(b domain.Barrier))
 	// CloseBarrier: operator / sensor close — sends the close command to the
 	// device when one is configured, then marks the barrier CLOSED.
 	CloseBarrier(barrierID uuid.UUID, reason string) (*CloseResult, error)
@@ -68,6 +72,7 @@ type barrierService struct {
 	agents     AgentExecutor // nil = no device-agents
 	timers     map[uuid.UUID]*time.Timer
 	timersLock sync.Mutex
+	onOperator func(b domain.Barrier)
 }
 
 // agentCommandTimeout covers a Hikvision pulse (1 s) plus its retries.
@@ -294,6 +299,27 @@ func (s *barrierService) ResolveLaneBarrier(branchID uuid.UUID, direction domain
 		return nil, fmt.Errorf("%s yo'nalishi uchun shlagbaum topilmadi", direction)
 	}
 	return b, nil
+}
+
+func (s *barrierService) SetOperatorOpenListener(fn func(b domain.Barrier)) {
+	s.timersLock.Lock()
+	s.onOperator = fn
+	s.timersLock.Unlock()
+}
+
+func (s *barrierService) OpenByOperator(barrierID uuid.UUID, reason string) error {
+	if err := s.OpenBarrier(barrierID, reason); err != nil {
+		return err
+	}
+	s.timersLock.Lock()
+	fn := s.onOperator
+	s.timersLock.Unlock()
+	if fn != nil {
+		if b, err := s.repo.GetByID(barrierID); err == nil && b != nil {
+			fn(*b)
+		}
+	}
+	return nil
 }
 
 func (s *barrierService) OpenForLane(branchID uuid.UUID, direction domain.DirectionType, barrierID *uuid.UUID, reason string) error {

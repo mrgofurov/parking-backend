@@ -17,6 +17,9 @@ const (
 	WSEventPayment         WSEventType = "PAYMENT_SUCCESS"
 	WSEventOccupancyUpdate WSEventType = "OCCUPANCY_UPDATE"
 	WSEventExitUnknown     WSEventType = "VEHICLE_EXIT_UNKNOWN"
+	// A payment was recorded but the exit barrier was kept closed because
+	// another unpaid car stands at it.
+	WSEventBarrierHeld WSEventType = "EXIT_BARRIER_HELD"
 )
 
 type WSMessage struct {
