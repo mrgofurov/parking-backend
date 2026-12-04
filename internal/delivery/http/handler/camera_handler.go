@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -16,10 +17,11 @@ type CameraHandler struct {
 	repo       repository.CameraRepository
 	branchRepo repository.BranchRepository
 	devices    *service.DeviceMonitor
+	live       *service.LiveView
 }
 
-func NewCameraHandler(repo repository.CameraRepository, branchRepo repository.BranchRepository, devices *service.DeviceMonitor) *CameraHandler {
-	return &CameraHandler{repo: repo, branchRepo: branchRepo, devices: devices}
+func NewCameraHandler(repo repository.CameraRepository, branchRepo repository.BranchRepository, devices *service.DeviceMonitor, live *service.LiveView) *CameraHandler {
+	return &CameraHandler{repo: repo, branchRepo: branchRepo, devices: devices, live: live}
 }
 
 func (h *CameraHandler) ListCameras(c *fiber.Ctx) error {
@@ -172,6 +174,27 @@ func (h *CameraHandler) PingCamera(c *fiber.Ctx) error {
 		"status": health.Status, "ping_ms": health.PingMS, "is_alive": health.Online,
 		"via_agent": health.ViaAgent, "message": health.Message,
 	}, health.Message)
+}
+
+// Frame returns the camera's current picture for the panel's live view.
+func (h *CameraHandler) Frame(c *fiber.Ctx) error {
+	id, err := uuid.Parse(c.Params("id"))
+	if err != nil {
+		return response.Error(c, fiber.StatusBadRequest, "Yaroqsiz ID")
+	}
+	if h.live == nil {
+		return response.Error(c, fiber.StatusServiceUnavailable, "Jonli tasvir o'chirilgan")
+	}
+	jpeg, err := h.live.Frame(id)
+	if errors.Is(err, service.ErrCameraNotFound) {
+		return response.Error(c, fiber.StatusNotFound, "Kamera topilmadi")
+	}
+	if err != nil {
+		return response.Error(c, fiber.StatusServiceUnavailable, err.Error())
+	}
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	c.Type("jpg")
+	return c.Send(jpeg)
 }
 
 func (h *CameraHandler) UpdateCamera(c *fiber.Ctx) error {

@@ -70,6 +70,7 @@ func main() {
 		Click:     clickSvc,
 		Agents:    agentHub,
 		Devices:   deviceMon,
+		LiveView:  service.NewLiveView(repos.Camera, repos.Barrier, agentHub),
 	}
 
 	// 5. Fiber App & Routes

@@ -210,3 +210,41 @@ func TestAgentReconnectsAfterDrop(t *testing.T) {
 	be.hub.Disconnect(ag.ID)
 	waitFor(t, "agent back online", func() bool { return be.hub.IsOnline(ag.ID) })
 }
+
+// A camera picture travels from the capture-service through the agent.
+func TestCameraFrameThroughAgent(t *testing.T) {
+	be := startBackend(t)
+	ag, token := be.newAgent(t)
+	size := 1000
+	capture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/cameras/cam-exit/snapshot" || r.URL.Query().Get("width") == "" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(make([]byte, size))
+	}))
+	defer capture.Close()
+	old := agent.CaptureURL
+	agent.CaptureURL = capture.URL
+	defer func() { agent.CaptureURL = old }()
+	runAgent(t, be.url, token)
+	waitFor(t, "agent online", func() bool { return be.hub.IsOnline(ag.ID) })
+
+	frame := func(camera string) (agentproto.Message, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return be.hub.Frame(ctx, ag.ID, camera)
+	}
+	if res, err := frame("cam-exit"); err != nil || len(res.JPEG) != size {
+		t.Fatalf("frame: %d bytes, %v", len(res.JPEG), err)
+	}
+	for _, code := range []string{"cam-other", "../../config", "cam-exit?x=1", ""} {
+		if res, err := frame(code); err == nil || res.Type == "" {
+			t.Fatalf("%q: want the agent's error, got %+v %v", code, res, err)
+		}
+	}
+	size = 200 << 10 // an old capture-service that ignores the width
+	if _, err := frame("cam-exit"); err == nil {
+		t.Fatal("a huge frame went out on the barrier's socket")
+	}
+}

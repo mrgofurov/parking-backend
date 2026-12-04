@@ -1,6 +1,8 @@
 package httpdelivery
 
 import (
+	"strings"
+
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/logger"
@@ -39,6 +41,8 @@ func SetupRoutes(
 	app.Use(recover.New())
 	app.Use(logger.New(logger.Config{
 		Format: "[${time}] ${status} - ${latency} ${method} ${path}\n",
+		// Live view: several lines a second would push the barrier and payment logs out.
+		Next: func(c *fiber.Ctx) bool { return strings.HasSuffix(c.Path(), "/frame") },
 	}))
 	app.Use(cors.New(cors.Config{
 		AllowOrigins:     "*",
@@ -59,7 +63,7 @@ func SetupRoutes(
 		Tariff:  handler.NewTariffHandler(services.Tariff),
 		Payment: handler.NewPaymentHandler(services.Payment),
 		Barrier: handler.NewBarrierHandler(services.Barrier, services.Devices),
-		Camera:  handler.NewCameraHandler(repos.Camera, repos.Branch, services.Devices),
+		Camera:  handler.NewCameraHandler(repos.Camera, repos.Branch, services.Devices, services.LiveView),
 		Report:  handler.NewReportHandler(services.Report, repos.Branch),
 		Display: handler.NewDisplayHandler(services.ANPR, services.Display, services.QRPayment, repos.Camera, repos.Branch),
 		Pay: handler.NewPayHandler(cfg, services.ANPR, services.Display, services.Click,
@@ -179,6 +183,7 @@ func SetupRoutes(
 	protected.Post("/cameras", adminMW, h.Camera.CreateCamera)
 	protected.Put("/cameras/:id", adminMW, h.Camera.UpdateCamera)
 	protected.Post("/cameras/:id/ping", h.Camera.PingCamera)
+	protected.Get("/cameras/:id/frame", h.Camera.Frame)
 	protected.Delete("/cameras/:id", adminMW, h.Camera.DeleteCamera)
 
 	// Reports & Dashboard
@@ -210,4 +215,5 @@ type Services struct {
 	Click     service.ClickService
 	Agents    *service.AgentHub
 	Devices   *service.DeviceMonitor
+	LiveView  *service.LiveView
 }

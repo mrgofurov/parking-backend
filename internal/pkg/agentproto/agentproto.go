@@ -21,6 +21,8 @@ const (
 	OpOpen  = "open"
 	OpClose = "close"
 	OpPing  = "ping"
+	// OpFrame asks for the current picture of a camera (live view).
+	OpFrame = "frame"
 )
 
 type Message struct {
@@ -30,6 +32,10 @@ type Message struct {
 	// command
 	Op   string           `json:"op,omitempty"`
 	Spec *barrierctl.Spec `json:"spec,omitempty"`
+
+	// frame: the camera's code, and the picture in the result
+	Camera string `json:"camera,omitempty"`
+	JPEG   []byte `json:"jpeg,omitempty"`
 
 	// result
 	OK    bool                   `json:"ok,omitempty"`

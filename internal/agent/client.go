@@ -160,6 +160,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 		go func(cmd agentproto.Message) {
 			if err := write(c.Exec(cmd)); err != nil {
 				log.Printf("[agent] natijani yuborib bo'lmadi: %v\n", err)
+				_ = conn.Close() // it cannot send any more: reconnect now, or the next results are lost too
 			}
 		}(msg)
 	}
@@ -179,6 +180,15 @@ func deviceKey(s barrierctl.Spec) string {
 // ExecuteCommand runs a backend command on the local hardware.
 func ExecuteCommand(cmd agentproto.Message) agentproto.Message {
 	res := agentproto.Message{Type: agentproto.TypeResult, ID: cmd.ID}
+	if cmd.Op == agentproto.OpFrame { // no device lock, no log line per frame
+		jpeg, err := captureFrame(cmd.Camera)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		res.OK, res.JPEG = true, jpeg
+		return res
+	}
 	if cmd.Spec == nil {
 		res.Error = "spec yo'q"
 		return res

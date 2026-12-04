@@ -228,6 +228,19 @@ func (h *AgentHub) Serve(agent *domain.Agent, sock AgentSocket, remoteAddr strin
 
 // Execute sends a command to the agent and waits for its result.
 func (h *AgentHub) Execute(ctx context.Context, agentID uuid.UUID, op string, spec barrierctl.Spec) (agentproto.Message, error) {
+	return h.send(ctx, agentID, agentproto.Message{Op: op, Spec: &spec})
+}
+
+// Frame asks the agent for the current picture of a camera. Call it through
+// LiveView, which keeps frames from delaying the barrier commands.
+func (h *AgentHub) Frame(ctx context.Context, agentID uuid.UUID, camera string) (agentproto.Message, error) {
+	// An agent that does not know the op answers "noma'lum buyruq" only when there is a spec.
+	return h.send(ctx, agentID, agentproto.Message{Op: agentproto.OpFrame, Camera: camera, Spec: &barrierctl.Spec{}})
+}
+
+// send: an error together with a result message is the agent's own answer,
+// without one the agent could not be reached.
+func (h *AgentHub) send(ctx context.Context, agentID uuid.UUID, cmd agentproto.Message) (agentproto.Message, error) {
 	h.mu.Lock()
 	c := h.conns[agentID]
 	h.mu.Unlock()
@@ -246,7 +259,8 @@ func (h *AgentHub) Execute(ctx context.Context, agentID uuid.UUID, op string, sp
 		c.pendMu.Unlock()
 	}()
 
-	data, err := json.Marshal(agentproto.Message{Type: agentproto.TypeCommand, ID: id, Op: op, Spec: &spec})
+	cmd.Type, cmd.ID = agentproto.TypeCommand, id
+	data, err := json.Marshal(cmd)
 	if err != nil {
 		return agentproto.Message{}, err
 	}
