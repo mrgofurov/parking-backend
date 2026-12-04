@@ -485,6 +485,9 @@ type SessionFilter struct {
 type ParkingSessionRepository interface {
 	Create(session *domain.ParkingSession) error
 	Update(session *domain.ParkingSession) error
+	// UpdateIfActive saves session only while its stored row is still ACTIVE and
+	// reports whether it did: a payment may have closed it since it was read.
+	UpdateIfActive(session *domain.ParkingSession) (bool, error)
 	GetByID(id uuid.UUID) (*domain.ParkingSession, error)
 	GetBySessionCode(code string) (*domain.ParkingSession, error)
 	FindActiveByPlate(plate string) (*domain.ParkingSession, error)
@@ -513,6 +516,16 @@ func (r *parkingSessionRepo) Create(session *domain.ParkingSession) error {
 
 func (r *parkingSessionRepo) Update(session *domain.ParkingSession) error {
 	return r.db.Save(session).Error
+}
+
+func (r *parkingSessionRepo) UpdateIfActive(session *domain.ParkingSession) (bool, error) {
+	// Not Save: when no row matches it falls back to an upsert, which would
+	// reopen the closed session.
+	res := r.db.Model(&domain.ParkingSession{}).
+		Where("id = ? AND status = ?", session.ID, domain.SessionActive).
+		Select("*").Omit("Tariff", "Client", "Payments").
+		Updates(session)
+	return res.RowsAffected == 1, res.Error
 }
 
 func (r *parkingSessionRepo) GetByID(id uuid.UUID) (*domain.ParkingSession, error) {

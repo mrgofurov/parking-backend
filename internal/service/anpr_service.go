@@ -458,15 +458,7 @@ func (s *anprService) handleExit(
 					return &ANPRProcessResult{Session: recent, Ignored: true,
 						Message: "Avtomobil hozirgina chiqqan, shlagbaum qayta ochilmadi"}, nil
 				}
-				opened, barrierErr := s.openLane(l, "Oldindan to'langan: "+plate)
-				s.showLetOut(l.cam, opened, DisplayState{State: DisplayPaid, PlateNumber: plate, EntryTime: &recent.EntryTime,
-					ExitTime: recent.ExitTime, DurationMin: recent.DurationMin, Amount: recent.FinalFee,
-					Message: "To'lov qilingan. Yo'lingiz ochiq!"})
-				msg := "Sessiya oldindan to'langan, shlagbaum ochildi"
-				if !opened {
-					msg = "Sessiya oldindan to'langan, lekin " + barrierErr
-				}
-				return &ANPRProcessResult{Session: recent, BarrierOpened: opened, BarrierError: barrierErr, Message: msg}, nil
+				return s.letOutPaid(plate, l, recent), nil
 			}
 		}
 
@@ -517,8 +509,10 @@ func (s *anprService) handleExit(
 	// Case 1: nothing to pay
 	if session.FinalFee == 0 {
 		session.Status = domain.SessionCompleted
-		if err := s.repos.ParkingSession.Update(session); err != nil {
+		if ok, err := s.repos.ParkingSession.UpdateIfActive(session); err != nil {
 			return nil, err
+		} else if !ok {
+			return s.exitAlreadyClosed(plate, l, session)
 		}
 		opened, barrierErr := s.openLane(l, fmt.Sprintf("Chiqish ruxsat etildi (%s): %s", calc.Description, plate))
 		s.hub.Broadcast(WSEventExit, session)
@@ -541,8 +535,10 @@ func (s *anprService) handleExit(
 	}
 
 	// Case 2: payment required — barrier stays closed until paid.
-	if err := s.repos.ParkingSession.Update(session); err != nil {
+	if ok, err := s.repos.ParkingSession.UpdateIfActive(session); err != nil {
 		return nil, err
+	} else if !ok {
+		return s.exitAlreadyClosed(plate, l, session)
 	}
 	s.hub.Broadcast(WSEventExit, session)
 
@@ -594,13 +590,13 @@ func (s *anprService) handleExit(
 		}
 		s.display.Update(l.cam, func(cur DisplayState) (DisplayState, bool) {
 			cur.QRPayload, cur.PaymentRequestID, cur.ExpiresAt = "", nil, nil
-			cur.Message = "Shlagbaum ochilishini kuting. Ochilmasa, operatorga murojaat qiling."
+			cur.Message = waitForBarrierMsg
 			return cur, waiting(cur)
 		})
 		res.Session = now
 		res.RequiresPayment = false
 		res.AmountDue = 0
-		res.Message = "Sessiya allaqachon yopilgan, to'lov talab qilinmaydi"
+		res.Message = alreadyClosedMsg
 		return res, nil
 	}
 	switch {
@@ -626,6 +622,54 @@ func (s *anprService) handleExit(
 
 	log.Printf("[ANPR] EXIT PAYMENT REQUIRED: %s (Amount due: %.0f UZS)\n", plate, session.FinalFee)
 	return res, nil
+}
+
+const (
+	waitForBarrierMsg = "Shlagbaum ochilishini kuting. Ochilmasa, operatorga murojaat qiling."
+	alreadyClosedMsg  = "Sessiya allaqachon yopilgan, to'lov talab qilinmaydi"
+)
+
+// letOutPaid opens the lane for a car whose session is closed already.
+func (s *anprService) letOutPaid(plate string, l laneCtx, closed *domain.ParkingSession) *ANPRProcessResult {
+	opened, barrierErr := s.openLane(l, "Oldindan to'langan: "+plate)
+	s.showLetOut(l.cam, opened, DisplayState{State: DisplayPaid, PlateNumber: plate, EntryTime: &closed.EntryTime,
+		ExitTime: closed.ExitTime, DurationMin: closed.DurationMin, Amount: closed.FinalFee,
+		Message: "To'lov qilingan. Yo'lingiz ochiq!"})
+	msg := "Sessiya oldindan to'langan, shlagbaum ochildi"
+	if !opened {
+		msg = "Sessiya oldindan to'langan, lekin " + barrierErr
+	}
+	return &ANPRProcessResult{Session: closed, BarrierOpened: opened, BarrierError: barrierErr, Message: msg}
+}
+
+// exitAlreadyClosed: session was closed while this read of its car was being
+// handled, so the car stands at the barrier and must not be asked to pay (again).
+func (s *anprService) exitAlreadyClosed(plate string, l laneCtx, session *domain.ParkingSession) (*ANPRProcessResult, error) {
+	closed, err := s.repos.ParkingSession.GetByID(session.ID)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("[ANPR] %s: sessiya shu payt yopildi (%s), qayta to'lov so'ralmaydi\n", plate, closed.SessionCode)
+
+	paid := len(closed.Payments) > 0
+	// The payment is opening this lane right now. A second open could land
+	// late, when the next car stands at the barrier.
+	paymentOpens := paid && l.camID != nil && closed.ExitCameraID != nil && *closed.ExitCameraID == *l.camID
+	// Closed by hand with a fee due: only the operator lets it out.
+	byHand := !paid && session.FinalFee > 0
+	if !paymentOpens && !byHand {
+		return s.letOutPaid(plate, l, closed), nil
+	}
+
+	// The car holds the lane until then, unless the payment has already
+	// put its result on the monitor.
+	s.display.Update(l.cam, func(cur DisplayState) (DisplayState, bool) {
+		done := cur.PlateNumber == plate && (cur.State == DisplayPaid || cur.State == DisplayError)
+		return DisplayState{State: DisplayPaymentRequired, PlateNumber: plate, EntryTime: &closed.EntryTime,
+			ExitTime: closed.ExitTime, DurationMin: closed.DurationMin, Amount: session.FinalFee,
+			Message: waitForBarrierMsg}, !done
+	})
+	return &ANPRProcessResult{Session: closed, Message: alreadyClosedMsg}, nil
 }
 
 // showLetOut shows st for a car that owes nothing. If its barrier failed to

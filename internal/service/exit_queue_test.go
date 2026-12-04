@@ -666,6 +666,13 @@ func (f *flakySessions) Update(s *domain.ParkingSession) error {
 	return f.ParkingSessionRepository.Update(s)
 }
 
+func (f *flakySessions) UpdateIfActive(s *domain.ParkingSession) (bool, error) {
+	if f.fail(s.PlateNumber, &f.updates) {
+		return false, errFlaky
+	}
+	return f.ParkingSessionRepository.UpdateIfActive(s)
+}
+
 func (f *flakySessions) FindActiveByPlate(plate string) (*domain.ParkingSession, error) {
 	if f.fail(plate, &f.lookup) {
 		return nil, errFlaky
@@ -1284,4 +1291,131 @@ func TestExitFailedRenewalDuringQRCreationKeepsNewQR(t *testing.T) {
 	if st := e.screen(t, DisplayPaymentRequired, "01A111AA"); *st.PaymentRequestID == old {
 		t.Fatalf("expired QR on the monitor: %+v", st)
 	}
+}
+
+// racingTariff runs during() between handleExit's read of the session and its
+// save, like a payment that lands at that very moment.
+type racingTariff struct {
+	TariffService
+	during func()
+}
+
+func (r *racingTariff) CalculateFee(tr *domain.Tariff, c *domain.Client, min int) FeeCalculationResult {
+	if during := r.during; during != nil {
+		r.during = nil
+		during()
+	}
+	return r.TariffService.CalculateFee(tr, c, min)
+}
+
+// paidOnce checks the session stayed closed with one payment and no QR left.
+func (e *exitEnv) paidOnce(t *testing.T, id uuid.UUID) {
+	t.Helper()
+	s, err := e.repos.ParkingSession.GetByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Status != domain.SessionCompleted || len(s.Payments) != 1 || s.FinalFee != s.Payments[0].Amount {
+		t.Fatalf("session %s, fee %.0f, %d payments", s.Status, s.FinalFee, len(s.Payments))
+	}
+	if pr, err := e.repos.PaymentRequest.GetPendingBySession(id); err == nil && pr != nil {
+		t.Fatalf("the driver is asked to pay again: %+v", pr)
+	}
+}
+
+// The cashier takes the money while the exit camera's read is being handled:
+// saving the read must not reopen the paid session.
+func TestExitCashDuringReadIsNotChargedTwice(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.anpr.tariffSvc = &racingTariff{TariffService: e.anpr.tariffSvc, during: func() {
+		if _, err := e.pay.CompleteSessionPayment(a.ID, CompletePaymentInput{Amount: 7000, Method: domain.PaymentCash}); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	res := e.read(t, "01A111AA")
+	e.paidOnce(t, a.ID)
+	if res.RequiresPayment || !res.BarrierOpened {
+		t.Fatalf("A has paid and stands at the barrier: %+v", res)
+	}
+	e.screen(t, DisplayPaid, "01A111AA")
+}
+
+// Same for a car that pays its QR while it is being read again.
+func TestExitQRPaidDuringReadIsNotChargedTwice(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.read(t, "01A111AA")
+	st := e.screen(t, DisplayPaymentRequired, "01A111AA")
+	e.anpr.tariffSvc = &racingTariff{TariffService: e.anpr.tariffSvc, during: func() { e.mockPay(t, st) }}
+
+	e.anpr.recentEvents = map[string]time.Time{}
+	if res := e.read(t, "01A111AA"); res.RequiresPayment || res.BarrierOpened {
+		t.Fatalf("A has paid and its payment opened the barrier: %+v", res)
+	}
+	e.paidOnce(t, a.ID)
+	e.screen(t, DisplayPaid, "01A111AA")
+}
+
+// The payment's own open command is still running when the read finds the
+// session closed: no second open (it could let the next car out), and the car
+// keeps the lane until the result is known.
+func TestExitReadDuringSlowPaymentOpenHoldsLane(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 3*time.Hour)
+	e.read(t, "01A111AA")
+	e.screen(t, DisplayPaymentRequired, "01A111AA")
+
+	opening, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	e.pay.(*paymentService).barrierSvc = &slowBarrier{BarrierService: e.barriers, during: func() { close(opening); <-release }}
+	e.anpr.tariffSvc = &racingTariff{TariffService: e.anpr.tariffSvc, during: func() {
+		go func() {
+			defer close(done)
+			_, _ = e.pay.CompleteSessionPayment(a.ID, CompletePaymentInput{Amount: 10000, Method: domain.PaymentCash})
+		}()
+		<-opening
+	}}
+
+	e.anpr.recentEvents = map[string]time.Time{}
+	if res := e.read(t, "01A111AA"); res.RequiresPayment || res.BarrierOpened {
+		t.Fatalf("the payment is opening the barrier: %+v", res)
+	}
+	if res := e.read(t, "01B222BB"); !res.Queued {
+		t.Fatalf("B must wait behind A: %+v", res)
+	}
+	close(release)
+	<-done
+	if st := e.screen(t, DisplayError, "01A111AA"); !st.stuck {
+		t.Fatalf("the barrier did not open, A is still there: %+v", st)
+	}
+	e.paidOnce(t, a.ID)
+}
+
+// Closed by hand with a fee due: the barrier waits for the operator.
+func TestExitClosedByHandDuringReadHoldsLane(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 3*time.Hour)
+	sessions := NewSessionService(e.repos, e.anpr.tariffSvc, e.barriers, e.anpr.hub)
+	e.anpr.tariffSvc = &racingTariff{TariffService: e.anpr.tariffSvc, during: func() {
+		if err := sessions.ManualClose(a.ID, "test"); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	if res := e.read(t, "01A111AA"); res.RequiresPayment || res.BarrierOpened {
+		t.Fatalf("closed by hand, nothing paid: %+v", res)
+	}
+	if s, _ := e.repos.ParkingSession.GetByID(a.ID); s.Status != domain.SessionCompleted {
+		t.Fatalf("session reopened: %s", s.Status)
+	}
+	if res := e.read(t, "01B222BB"); !res.Queued {
+		t.Fatalf("B must wait behind A: %+v", res)
+	}
+	if err := e.barriers.OpenByOperator(e.barrier.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.screen(t, DisplayPaymentRequired, "01B222BB")
 }
