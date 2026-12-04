@@ -86,13 +86,14 @@ func (e *exitEnv) read(t *testing.T, plate string) *ANPRProcessResult {
 	return res
 }
 
-// screen waits until the monitor shows state for plate.
+// screen waits until the monitor shows state for plate (a payment screen: with
+// its QR, which comes a moment later).
 func (e *exitEnv) screen(t *testing.T, state, plate string) DisplayState {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		st := e.display.Get(e.cam)
-		if st.State == state && st.PlateNumber == plate {
+		if st.State == state && st.PlateNumber == plate && (state != DisplayPaymentRequired || st.PaymentRequestID != nil) {
 			return st
 		}
 		if time.Now().After(deadline) {
@@ -1160,5 +1161,127 @@ func TestExitStuckCarOutlastsGrace(t *testing.T) {
 	e.anpr.recentEvents = map[string]time.Time{}
 	if res := e.read(t, "01C333CC"); !res.BarrierOpened {
 		t.Fatalf("second read of the stuck car: %+v", res)
+	}
+}
+
+// slowQR runs during() while the QR is being created, like a payment that
+// arrives during the Munis call.
+type slowQR struct {
+	QRPaymentService
+	during func()
+}
+
+func (q *slowQR) RequestForSession(s *domain.ParkingSession, camID *uuid.UUID) (*domain.PaymentRequest, error) {
+	if q.during != nil {
+		q.during()
+		q.during = nil
+	}
+	return q.QRPaymentService.RequestForSession(s, camID)
+}
+
+// The cashier takes the money while the QR is being created and the car
+// leaves: its QR must not appear and hold the lane for the cars behind.
+func TestExitCashDuringQRCreationShowsNoQR(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 3*time.Hour)
+	e.anpr.qrSvc = &slowQR{QRPaymentService: e.qr, during: func() {
+		if _, err := e.pay.CompleteSessionPayment(a.ID, CompletePaymentInput{Amount: 10000, Method: domain.PaymentCash}); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	if res := e.read(t, "01A111AA"); res.RequiresPayment || res.PaymentRequest != nil {
+		t.Fatalf("A already paid: %+v", res)
+	}
+	e.screen(t, DisplayPaid, "01A111AA")
+	if pr, err := e.repos.PaymentRequest.GetPendingBySession(a.ID); err == nil && pr != nil {
+		t.Fatalf("a QR is still payable for a closed session: %+v", pr)
+	}
+
+	if res := e.read(t, "01B222BB"); res.Queued {
+		t.Fatalf("B waits behind a car that has left: %+v", res)
+	}
+	e.screen(t, DisplayPaymentRequired, "01B222BB")
+}
+
+// Same, but the barrier fails to open: the car is still at the barrier and
+// keeps the lane, or the next car's payment would let it out instead.
+func TestExitCashDuringQRCreationBarrierFails(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 3*time.Hour)
+	e.anpr.qrSvc = &slowQR{QRPaymentService: e.qr, during: func() {
+		e.breakBarrier(t)
+		if _, err := e.pay.CompleteSessionPayment(a.ID, CompletePaymentInput{Amount: 10000, Method: domain.PaymentCash}); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	e.read(t, "01A111AA")
+	if st := e.screen(t, DisplayError, "01A111AA"); !st.stuck {
+		t.Fatalf("A does not hold the lane: %+v", st)
+	}
+	if res := e.read(t, "01B222BB"); !res.Queued {
+		t.Fatalf("B must wait behind A: %+v", res)
+	}
+}
+
+// The operator closes the session by hand during the call: nothing opened the
+// barrier, so the car keeps the lane until the operator does.
+func TestExitSessionClosedByHandDuringQRCreationHoldsLane(t *testing.T) {
+	e := newExitEnv(t)
+	a := e.parked(t, "01A111AA", 2*time.Hour)
+	e.parked(t, "01B222BB", 3*time.Hour)
+	e.anpr.qrSvc = &slowQR{QRPaymentService: e.qr, during: func() {
+		if err := e.db.Model(&domain.ParkingSession{}).Where("id = ?", a.ID).Update("status", domain.SessionCompleted).Error; err != nil {
+			t.Error(err)
+		}
+	}}
+
+	e.read(t, "01A111AA")
+	if st := e.display.Get(e.cam); st.QRPayload != "" || st.Message == "QR kod tayyorlanmoqda..." {
+		t.Fatalf("A waits for a QR that will not come: %+v", st)
+	}
+	if res := e.read(t, "01B222BB"); !res.Queued {
+		t.Fatalf("B must wait behind A: %+v", res)
+	}
+	if err := e.barriers.OpenByOperator(e.barrier.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.screen(t, DisplayPaymentRequired, "01B222BB")
+}
+
+// The operator lets the car out during the call: its QR must not come up.
+func TestExitLaneClearDuringQRCreationShowsNoQR(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.anpr.qrSvc = &slowQR{QRPaymentService: e.qr, during: func() { e.display.ClearWaiting(e.cam) }}
+
+	e.read(t, "01A111AA")
+	if st := e.display.Get(e.cam); st.State != DisplayIdle {
+		t.Fatalf("QR of a car that has left: %+v", st)
+	}
+}
+
+// The car is read again while its QR expires: a renewal that fails in the poll
+// loop meanwhile must not keep the new QR off the monitor.
+func TestExitFailedRenewalDuringQRCreationKeepsNewQR(t *testing.T) {
+	e := newExitEnv(t)
+	e.parked(t, "01A111AA", 2*time.Hour)
+	e.read(t, "01A111AA")
+	old := *e.screen(t, DisplayPaymentRequired, "01A111AA").PaymentRequestID
+	e.db.Model(&domain.PaymentRequest{}).Where("id = ?", old).Update("status", domain.PaymentRequestExpired)
+	e.anpr.qrSvc = &slowQR{QRPaymentService: e.qr, during: func() {
+		// What reissueIfDisplayed does when Munis fails.
+		e.display.SetIf(e.cam, func(cur DisplayState) bool {
+			return cur.PaymentRequestID != nil && *cur.PaymentRequestID == old
+		}, DisplayState{State: DisplayError, PlateNumber: "01A111AA", unpaid: true})
+	}}
+
+	e.anpr.recentEvents = map[string]time.Time{}
+	e.read(t, "01A111AA")
+	if st := e.screen(t, DisplayPaymentRequired, "01A111AA"); *st.PaymentRequestID == old {
+		t.Fatalf("expired QR on the monitor: %+v", st)
 	}
 }

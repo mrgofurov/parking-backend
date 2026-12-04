@@ -563,16 +563,52 @@ func (s *anprService) handleExit(
 		DiscountAmount: calc.DiscountAmount,
 		Amount:         session.FinalFee,
 		Description:    calc.Description,
-		Message:        "QR kodni skanerlab to'lang",
+		Message:        "QR kod tayyorlanmoqda...",
 	}
 
+	// The Munis call takes up to 15 s. The car takes the lane first, so a cash
+	// payment or a manual open meanwhile finds it at the barrier. Its own QR,
+	// if already up, stays.
+	waiting := func(cur DisplayState) bool {
+		return cur.State == DisplayPaymentRequired && cur.PlateNumber == plate
+	}
+	s.display.Update(l.cam, func(cur DisplayState) (DisplayState, bool) {
+		if waiting(cur) {
+			cur.heldSince = time.Time{} // just read: the hold starts again
+			// This call renews the QR: a failed reissueIfDisplayed must not
+			// replace the screen meanwhile.
+			cur.PaymentRequestID = nil
+			return cur, true
+		}
+		return disp, true
+	})
+	disp.Message = "QR kodni skanerlab to'lang"
+
 	pr, qrErr := s.qrSvc.RequestForSession(session, l.camID)
+	if now, err := s.repos.ParkingSession.GetByID(session.ID); err == nil && now.Status != domain.SessionActive {
+		// Closed during the call: cash, the expired QR paid at the last second
+		// (the payment updates the monitor itself), or by hand in the panel
+		// (nothing does, and the barrier is still closed).
+		if pr != nil {
+			_, _ = s.repos.PaymentRequest.MarkStatus(pr.ID, domain.PaymentRequestPending, domain.PaymentRequestCancelled)
+		}
+		s.display.Update(l.cam, func(cur DisplayState) (DisplayState, bool) {
+			cur.QRPayload, cur.PaymentRequestID, cur.ExpiresAt = "", nil, nil
+			cur.Message = "Shlagbaum ochilishini kuting. Ochilmasa, operatorga murojaat qiling."
+			return cur, waiting(cur)
+		})
+		res.Session = now
+		res.RequiresPayment = false
+		res.AmountDue = 0
+		res.Message = "Sessiya allaqachon yopilgan, to'lov talab qilinmaydi"
+		return res, nil
+	}
 	switch {
 	case qrErr == nil && pr != nil && pr.Status == domain.PaymentRequestPaid:
-		// Paid between reads (expired QR paid at the last second) — completion already opened the barrier.
+		// The money arrived but the session could not be closed.
 		res.RequiresPayment = false
 		res.Message = "To'lov allaqachon qabul qilingan"
-		return res, nil
+		disp.Message = "To'lov qabul qilindi. Operatorga murojaat qiling."
 	case qrErr == nil && pr != nil:
 		res.PaymentRequest = pr
 		disp.QRPayload = pr.QRPayload
@@ -585,7 +621,8 @@ func (s *anprService) handleExit(
 		log.Printf("[ANPR] %s: QR yaratilmadi: %v\n", plate, qrErr)
 		disp.Message = "QR vaqtincha mavjud emas. To'lovni kassada amalga oshiring"
 	}
-	s.display.Set(l.cam, disp)
+	// Not if the car was paid for or let out meanwhile.
+	s.display.SetIf(l.cam, waiting, disp)
 
 	log.Printf("[ANPR] EXIT PAYMENT REQUIRED: %s (Amount due: %.0f UZS)\n", plate, session.FinalFee)
 	return res, nil
