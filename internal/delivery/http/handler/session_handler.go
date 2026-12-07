@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"errors"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -24,10 +26,19 @@ func (h *SessionHandler) ListSessions(c *fiber.Ctx) error {
 	status := domain.SessionStatus(c.Query("status"))
 	page, _ := strconv.Atoi(c.Query("page", "1"))
 	limit, _ := strconv.Atoi(c.Query("limit", "20"))
+	if limit > 100 {
+		limit = 100
+	}
+	start, end, err := parseEntryDateRange(c.Query("from"), c.Query("to"), time.Local)
+	if err != nil {
+		return response.Error(c, fiber.StatusBadRequest, err.Error())
+	}
 
 	filter := repository.SessionFilter{
 		PlateNumber: plate,
 		Status:      status,
+		StartDate:   start,
+		EndDate:     end,
 		Page:        page,
 		Limit:       limit,
 	}
@@ -43,6 +54,32 @@ func (h *SessionHandler) ListSessions(c *fiber.Ctx) error {
 		"page":  page,
 		"limit": limit,
 	})
+}
+
+// parseEntryDateRange turns ?from=YYYY-MM-DD&to=YYYY-MM-DD (both optional,
+// both inclusive, in the server's local day) into entry_time bounds.
+func parseEntryDateRange(from, to string, loc *time.Location) (*time.Time, *time.Time, error) {
+	var start, end *time.Time
+	if from != "" {
+		d, err := time.ParseInLocation("2006-01-02", from, loc)
+		if err != nil {
+			return nil, nil, errors.New("Boshlanish sanasi noto'g'ri (YYYY-MM-DD)")
+		}
+		start = &d
+	}
+	if to != "" {
+		d, err := time.ParseInLocation("2006-01-02", to, loc)
+		if err != nil {
+			return nil, nil, errors.New("Tugash sanasi noto'g'ri (YYYY-MM-DD)")
+		}
+		// The whole "to" day: up to the last microsecond Postgres keeps.
+		last := d.AddDate(0, 0, 1).Add(-time.Microsecond)
+		end = &last
+	}
+	if start != nil && end != nil && start.After(*end) {
+		return nil, nil, errors.New("Boshlanish sanasi tugash sanasidan keyin bo'lishi mumkin emas")
+	}
+	return start, end, nil
 }
 
 func (h *SessionHandler) GetSession(c *fiber.Ctx) error {
