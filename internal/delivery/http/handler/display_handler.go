@@ -48,6 +48,22 @@ func (h *DisplayHandler) GetLaneState(c *fiber.Ctx) error {
 	return response.Success(c, out)
 }
 
+// ClearLane: POST /api/v1/display/:camera/clear — the operator takes a
+// payment / "no session" / error screen off the monitor when the camera did
+// not notice the car leave. Does not open the barrier.
+func (h *DisplayHandler) ClearLane(c *fiber.Ctx) error {
+	operator, _ := c.Locals("username").(string)
+	cleared, err := h.anprSvc.ClearLaneByOperator(c.Params("camera"), operator)
+	if err != nil {
+		return response.Error(c, fiber.StatusNotFound, err.Error())
+	}
+	msg := "Monitor bosh sahifaga qaytdi"
+	if !cleared {
+		msg = "Monitorda kutayotgan mashina yo'q"
+	}
+	return response.Success(c, fiber.Map{"cleared": cleared}, msg)
+}
+
 // ListLanes: GET /api/v1/display — cameras a display can be bound to.
 func (h *DisplayHandler) ListLanes(c *fiber.Ctx) error {
 	cams, err := h.camRepo.List()

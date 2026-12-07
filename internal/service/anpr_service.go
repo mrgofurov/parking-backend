@@ -58,6 +58,11 @@ type ANPRService interface {
 	// LaneClear: the camera sees no car any more; a payment / "no session"
 	// screen on its monitor goes back to the home screen.
 	LaneClear(idOrCode string) (bool, error)
+	// ClearLaneByOperator: the operator saw the car at the monitor leave
+	// (the camera did not report it): its payment / "no session" / error
+	// screen goes home and the next queued car gets its turn. The barrier is
+	// not touched.
+	ClearLaneByOperator(idOrCode, operator string) (bool, error)
 	// BarrierOpenedByOperator: operator opened a barrier from the panel; on
 	// an exit lane the car in front counts as gone and the queue moves on.
 	BarrierOpenedByOperator(barrier domain.Barrier)
@@ -133,6 +138,26 @@ func (s *anprService) LaneClear(idOrCode string) (bool, error) {
 	cleared := s.display.ClearWaiting(cam)
 	if cleared {
 		log.Printf("[ANPR] %s: mashina ketdi, monitor bosh sahifaga qaytdi\n", cam.Code)
+	}
+	return cleared, nil
+}
+
+func (s *anprService) ClearLaneByOperator(idOrCode, operator string) (bool, error) {
+	cam, err := s.ResolveCamera(idOrCode)
+	if err != nil || cam == nil {
+		return false, errors.New("kamera topilmadi")
+	}
+	if s.display == nil {
+		return false, nil
+	}
+	front := s.display.Get(cam)
+	// Unlike LaneClear the queue stays: cars read behind may still be there,
+	// and the lane-free hook gives the first of them its turn.
+	cleared := s.display.ClearWaiting(cam)
+	if cleared {
+		s.display.ForgetEndedUnpaid(cam)
+		log.Printf("[ANPR] %s: operator %q monitorni tozaladi — %s (%s) ketgan deb hisoblandi\n",
+			cam.Code, operator, front.PlateNumber, front.State)
 	}
 	return cleared, nil
 }

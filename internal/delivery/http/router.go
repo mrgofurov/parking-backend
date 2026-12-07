@@ -118,6 +118,7 @@ func SetupRoutes(
 
 	// QR (Munis / UzQR) payment requests
 	protected.Get("/payment-requests", h.Display.ListPaymentRequests)
+	protected.Post("/display/:camera/clear", h.Display.ClearLane)
 	protected.Post("/payment-requests/:id/check", h.Display.CheckPaymentRequest)
 	protected.Post("/payment-requests/:id/mock-pay", h.Display.MockPayPaymentRequest)
 	protected.Post("/payment-requests/:id/cancel", h.Display.CancelPaymentRequest)

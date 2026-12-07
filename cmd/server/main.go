@@ -39,7 +39,7 @@ func main() {
 	tariffSvc := service.NewTariffService(repos.Tariff)
 	displaySvc := service.NewDisplayService(wsHub, ledscreen.NewDriver)
 	displaySvc.SetPaymentTimeout(time.Duration(cfg.DisplayPaymentSeconds) * time.Second)
-	sessionSvc := service.NewSessionService(repos, tariffSvc, barrierSvc, wsHub)
+	sessionSvc := service.NewSessionService(repos, tariffSvc, barrierSvc, wsHub, displaySvc)
 	paymentSvc := service.NewPaymentService(repos, barrierSvc, displaySvc, wsHub)
 	qrSvc := service.NewQRPaymentService(cfg, repos, paymentSvc, displaySvc)
 	clickSvc := service.NewClickService(cfg, repos, qrSvc)

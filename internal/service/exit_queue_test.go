@@ -1398,7 +1398,7 @@ func TestExitClosedByHandDuringReadHoldsLane(t *testing.T) {
 	e := newExitEnv(t)
 	a := e.parked(t, "01A111AA", 2*time.Hour)
 	e.parked(t, "01B222BB", 3*time.Hour)
-	sessions := NewSessionService(e.repos, e.anpr.tariffSvc, e.barriers, e.anpr.hub)
+	sessions := NewSessionService(e.repos, e.anpr.tariffSvc, e.barriers, e.anpr.hub, e.display)
 	e.anpr.tariffSvc = &racingTariff{TariffService: e.anpr.tariffSvc, during: func() {
 		if err := sessions.ManualClose(a.ID, "test"); err != nil {
 			t.Error(err)

@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,7 @@ type sessionService struct {
 	tariffSvc  TariffService
 	barrierSvc BarrierService
 	hub        *WebSocketHub
+	display    *DisplayService // nil in tests that don't need lane monitors
 }
 
 func NewSessionService(
@@ -29,12 +31,14 @@ func NewSessionService(
 	tariffSvc TariffService,
 	barrierSvc BarrierService,
 	hub *WebSocketHub,
+	display *DisplayService,
 ) SessionService {
 	return &sessionService{
 		repos:      repos,
 		tariffSvc:  tariffSvc,
 		barrierSvc: barrierSvc,
 		hub:        hub,
+		display:    display,
 	}
 }
 
@@ -74,6 +78,10 @@ func (s *sessionService) ManualClose(sessionID uuid.UUID, reason string) error {
 	if pending, err := s.repos.PaymentRequest.GetPendingBySession(session.ID); err == nil && pending != nil {
 		_, _ = s.repos.PaymentRequest.MarkStatus(pending.ID, domain.PaymentRequestPending, domain.PaymentRequestCancelled)
 	}
+	// ...and so is its payment screen. The monitor state lives in memory: a
+	// closed session's QR used to stay up (refresh included) until the 15 min
+	// fallback (2026-12-07).
+	s.withdrawQROf(session)
 
 	// Decrement occupancy
 	branch, _ := s.repos.Branch.GetByID(session.BranchID)
@@ -116,4 +124,35 @@ func (s *sessionService) RecalculateFee(sessionID uuid.UUID) (*domain.ParkingSes
 
 func (s *sessionService) GetVehicleHistory(plate string) ([]domain.ParkingSession, error) {
 	return s.repos.ParkingSession.GetVehicleHistory(plate)
+}
+
+// withdrawQROf takes the QR off any lane monitor of the session's branch that
+// is waiting for its car and asks the driver to wait for the barrier. The
+// lane stays held — the same as a session closed by hand while its car was
+// being read (exitAlreadyClosed): the car may still stand there, and the cars
+// queued behind must not take their turn before the operator lets it out
+// (manual open), the camera reports it gone (lane-clear) or the operator
+// clears the screen.
+func (s *sessionService) withdrawQROf(session *domain.ParkingSession) {
+	if s.display == nil {
+		return
+	}
+	cams, err := s.repos.Camera.ListByBranch(session.BranchID)
+	if err != nil {
+		return
+	}
+	plate := NormalizePlate(session.PlateNumber)
+	for i := range cams {
+		cam := &cams[i]
+		if s.display.Update(cam, func(cur DisplayState) (DisplayState, bool) {
+			if !isBusy(cur.State) || NormalizePlate(cur.PlateNumber) != plate {
+				return cur, false
+			}
+			cur.QRPayload, cur.PaymentRequestID, cur.ExpiresAt = "", nil, nil
+			cur.Message = waitForBarrierMsg
+			return cur, true
+		}) {
+			log.Printf("[Display] %s: %s sessiyasi qo'lda yopildi — QR olib tashlandi, shlagbaum kutilmoqda\n", cam.Code, session.PlateNumber)
+		}
+	}
 }
