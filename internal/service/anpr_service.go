@@ -190,6 +190,7 @@ func (s *anprService) lockPlate(plate string) func() {
 }
 
 func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, error) {
+	arrived := time.Now()
 	cleanPlate := NormalizePlate(req.PlateNumber)
 	if len(cleanPlate) < 3 {
 		return nil, errors.New("davlat raqami ko'rsatilmagan yoki juda qisqa")
@@ -254,6 +255,10 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 			Message: fmt.Sprintf("Aniqlik past (%.0f%%), hodisa e'tiborga olinmadi", confidence)}, nil
 	}
 
+	if res := s.ignoreIfStale(req, arrived, cleanPlate, direction, camID); res != nil {
+		return res, nil
+	}
+
 	eventTime := time.Now()
 	if req.Timestamp != nil && !req.Timestamp.IsZero() && time.Since(*req.Timestamp) < 10*time.Minute && time.Until(*req.Timestamp) < time.Minute {
 		eventTime = *req.Timestamp // trust device clocks only when sane
@@ -261,6 +266,10 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 
 	unlock := s.lockPlate(cleanPlate)
 	defer unlock()
+	// Again under the lock: a read that came in fresh may have waited here.
+	if res := s.ignoreIfStale(req, arrived, cleanPlate, direction, camID); res != nil {
+		return res, nil
+	}
 
 	// 2. Anti-duplicate (same plate + lane within the window)
 	laneKey := string(direction)
@@ -293,6 +302,10 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		el := s.exitLaneFor(cam.ID)
 		el.mu.Lock()
 		defer el.mu.Unlock()
+		// Waited for the lane: the car may have left meanwhile.
+		if res := s.ignoreIfStale(req, arrived, cleanPlate, direction, camID); res != nil {
+			return res, nil
+		}
 		if q := s.enqueueIfBehind(el, cam, cleanPlate, snapshotPath); q != nil {
 			return q, nil
 		}
@@ -320,6 +333,37 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		res.Direction = direction
 	}
 	return res, err
+}
+
+// ignoreIfStale returns an Ignored result for a read too old to act on — the
+// car it saw is long gone from the gate — or nil. Two clocks are checked:
+//   - how long this call has been waiting (server clock, any source): a read
+//     that arrived fresh but waited on a lock;
+//   - the read's own detection time, for capture-service only (the branch PC,
+//     NTP): a read delivered late from a retry queue. Camera clocks
+//     (Hikvision) are often wrong and are not trusted for this.
+func (s *anprService) ignoreIfStale(req *ANPREventRequest, arrived time.Time, plate string,
+	direction domain.DirectionType, camID *uuid.UUID) *ANPRProcessResult {
+	if s.cfg.StaleEventSeconds <= 0 {
+		return nil
+	}
+	limit := time.Duration(s.cfg.StaleEventSeconds) * time.Second
+	age := time.Since(arrived)
+	why := "backendda kutib qoldi"
+	if age <= limit && req.Timestamp != nil && !req.Timestamp.IsZero() && (req.Source == "" || req.Source == "capture-service") {
+		age = time.Since(*req.Timestamp)
+		// The branch PC's clock against ours: if every read from a branch is
+		// "stale", that clock is behind, not the network.
+		why = fmt.Sprintf("%s da o'qilgan, server vaqti %s — kechikkan yoki filial kompyuteri soati orqada",
+			req.Timestamp.Local().Format("15:04:05"), time.Now().Format("15:04:05"))
+	}
+	if age <= limit {
+		return nil
+	}
+	log.Printf("[ANPR] %s (%s) eskirgan hodisa (%s; %s) — e'tiborga olinmadi, shlagbaum ochilmadi\n",
+		plate, direction, age.Round(time.Second), why)
+	return &ANPRProcessResult{Ignored: true, CameraID: camID, Direction: direction,
+		Message: fmt.Sprintf("Hodisa eskirgan (%s oldin o'qilgan), e'tiborga olinmadi", age.Round(time.Second))}
 }
 
 type laneCtx struct {

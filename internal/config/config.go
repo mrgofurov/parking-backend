@@ -39,6 +39,12 @@ type Config struct {
 	// re-read that changes nothing (already inside / already paid) opens the
 	// barrier only if the entry / exit happened longer ago than this.
 	ReopenGuardSeconds int
+	// StaleEventSeconds: a capture-service plate read older than this (by its
+	// own detection time) is logged and ignored — it neither opens a barrier
+	// nor opens/closes a session. On 2026-12-07 reads held up for 14 min by a
+	// stuck backend all arrived at once and opened both barriers with nobody
+	// there. 0 turns the check off.
+	StaleEventSeconds int
 	// DisplayPaymentSeconds: the exit monitor leaves the payment screen (QR)
 	// for the home screen after this long without payment, but a real car's QR
 	// stays at least 15 min (service.unpaidHoldMax). Normally it goes back
@@ -116,6 +122,7 @@ func LoadConfig() *Config {
 
 		ExitGraceMinutes:      getEnvAsInt("EXIT_GRACE_MINUTES", 15),
 		ReopenGuardSeconds:    getEnvAsInt("REOPEN_GUARD_SECONDS", 90),
+		StaleEventSeconds:     getEnvAsInt("STALE_EVENT_SECONDS", 60),
 		DisplayPaymentSeconds: getEnvAsInt("DISPLAY_PAYMENT_SECONDS", 300),
 		DeviceCheckSeconds:    getEnvAsInt("DEVICE_CHECK_SECONDS", 30),
 		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
