@@ -1,13 +1,16 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/smart-parking/parking-backend/internal/domain"
 	"github.com/smart-parking/parking-backend/internal/repository"
+	"gorm.io/gorm"
 )
 
 type SessionService interface {
@@ -16,6 +19,10 @@ type SessionService interface {
 	ManualClose(sessionID uuid.UUID, reason string) error
 	RecalculateFee(sessionID uuid.UUID) (*domain.ParkingSession, error)
 	GetVehicleHistory(plate string) ([]domain.ParkingSession, error)
+	// CancelStale cancels sessions open longer than maxAge (see staleSweep).
+	CancelStale(maxAge time.Duration) (int, error)
+	// RunStaleSweep calls CancelStale every `every` until ctx ends.
+	RunStaleSweep(ctx context.Context, maxAge, every time.Duration)
 }
 
 type sessionService struct {
@@ -155,4 +162,117 @@ func (s *sessionService) withdrawQROf(session *domain.ParkingSession) {
 			log.Printf("[Display] %s: %s sessiyasi qo'lda yopildi — QR olib tashlandi, shlagbaum kutilmoqda\n", cam.Code, session.PlateNumber)
 		}
 	}
+}
+
+// Sessions left open for good.
+//
+// A car whose exit was never recorded (misread at the exit and let out by
+// hand, a passing car or the camera's own on-screen text read at the entry —
+// "CAMERA01" on 2026-12-08) keeps an ACTIVE session forever: it inflates the
+// occupancy, and its plate gets in the way of matching misread exit plates.
+// Such sessions are CANCELLED, not COMPLETED: no money was taken, and a
+// completed session would count as revenue in the reports.
+//
+// A session whose car is at an exit right now is left alone: it was read at an
+// exit within the last hour, has a PENDING QR, or is on a lane monitor. A car
+// that really stayed longer (a weekend) is not stranded: its exit read reopens
+// the cancelled session (anprService.activeOrRevived) and the stay is billed.
+
+const staleSweepBatch = 500
+
+func (s *sessionService) CancelStale(maxAge time.Duration) (int, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	now := time.Now()
+	sessions, err := s.repos.ParkingSession.ListActiveEnteredBefore(now.Add(-maxAge), staleSweepBatch)
+	if err != nil {
+		return 0, err
+	}
+	note := fmt.Sprintf(" [Avtomatik bekor qilindi: %.0f soatdan ortiq faol qoldi, chiqish qayd etilmagan]", maxAge.Hours())
+	exitBefore := now.Add(-time.Hour)
+	cancelled := 0
+	branches := map[uuid.UUID]bool{}
+	for i := range sessions {
+		ses := &sessions[i]
+		// Any PENDING QR, even past its expiry: the poll loop gives it a last
+		// Munis check before EXPIRED, and money paid at the last second must
+		// still find an open session. The next sweep takes the session.
+		if _, err := s.repos.PaymentRequest.GetPendingBySession(ses.ID); !errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if s.onMonitor(ses) {
+			continue
+		}
+		// Read at an exit within the last hour (checked on the stored row):
+		// its car may be standing there or waiting in the exit queue.
+		ok, err := s.repos.ParkingSession.CancelStaleIfActive(ses.ID, note, now, exitBefore)
+		if err != nil {
+			return cancelled, err
+		}
+		if !ok {
+			continue
+		}
+		cancelled++
+		branches[ses.BranchID] = true
+		log.Printf("[Session] %s (%s, kirish %s) avtomatik bekor qilindi: %.0f soatdan ortiq faol\n",
+			ses.PlateNumber, ses.SessionCode, ses.EntryTime.Format("2006-01-02 15:04"), maxAge.Hours())
+	}
+	for id := range branches {
+		s.broadcastOccupancy(id)
+	}
+	return cancelled, nil
+}
+
+func (s *sessionService) RunStaleSweep(ctx context.Context, maxAge, every time.Duration) {
+	if maxAge <= 0 || every <= 0 {
+		return
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		if n, err := s.CancelStale(maxAge); err != nil {
+			log.Printf("[Session] eski sessiyalarni bekor qilishda xato: %v\n", err)
+		} else if n > 0 {
+			log.Printf("[Session] %d ta eski sessiya avtomatik bekor qilindi\n", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// onMonitor: some lane monitor of the session's branch shows its car.
+func (s *sessionService) onMonitor(ses *domain.ParkingSession) bool {
+	if s.display == nil {
+		return false
+	}
+	cams, err := s.repos.Camera.ListByBranch(ses.BranchID)
+	if err != nil {
+		return true // can't tell: try again next sweep
+	}
+	plate := NormalizePlate(ses.PlateNumber)
+	for i := range cams {
+		if st := s.display.Get(&cams[i]); isBusy(st.State) && NormalizePlate(st.PlateNumber) == plate {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sessionService) broadcastOccupancy(branchID uuid.UUID) {
+	branch, err := s.repos.Branch.GetByID(branchID)
+	if err != nil || branch == nil {
+		return
+	}
+	activeCount, _ := s.repos.ParkingSession.CountActiveByBranch(&branch.ID)
+	_ = s.repos.Branch.UpdateOccupiedSpaces(branch.ID, int(activeCount))
+	s.hub.Broadcast(WSEventOccupancyUpdate, map[string]interface{}{
+		"branch_id":        branch.ID,
+		"occupied_spaces":  activeCount,
+		"total_spaces":     branch.TotalSpaces,
+		"available_spaces": branch.TotalSpaces - int(activeCount),
+	})
 }

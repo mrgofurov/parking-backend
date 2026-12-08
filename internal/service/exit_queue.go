@@ -360,22 +360,7 @@ func lookupFailed(err error) bool {
 // similarPlates: at most two characters differ (changed, missing or extra), so
 // one may be a misread of the other.
 func similarPlates(a, b string) bool {
-	row := make([]int, len(b)+1) // Levenshtein distance
-	for j := range row {
-		row[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		diag := row[0]
-		row[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			diag, row[j] = row[j], min(diag+cost, row[j]+1, row[j-1]+1)
-		}
-	}
-	return row[len(b)] <= 2
+	return plateDistance(a, b) <= 2
 }
 
 // BarrierOpenedByOperator: the operator opened a barrier from the panel. On

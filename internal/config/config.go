@@ -54,7 +54,11 @@ type Config struct {
 	// online / offline.
 	DeviceCheckSeconds  int
 	PaymentQRTTLMinutes int // how long a generated QR stays payable
-	PaymentPollSeconds  int // how often pending Munis payments are checked
+	// StaleSessionHours: a session still ACTIVE this long after entry is
+	// cancelled automatically (its exit was never recorded: misread, let out
+	// by hand, or a bogus entry read). 0 turns it off.
+	StaleSessionHours  int
+	PaymentPollSeconds int // how often pending Munis payments are checked
 
 	// Munis (UzQR). Mode: "live" | "mock" | "off". Empty = live when configured, else off.
 	MunisMode        string
@@ -127,6 +131,7 @@ func LoadConfig() *Config {
 		DeviceCheckSeconds:    getEnvAsInt("DEVICE_CHECK_SECONDS", 30),
 		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
 		PaymentPollSeconds:    getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
+		StaleSessionHours:     getEnvAsInt("STALE_SESSION_HOURS", 24),
 
 		MunisMode:        getEnv("MUNIS_MODE", ""),
 		MunisApiURL:      getEnv("MUNIS_API_URL", ""),

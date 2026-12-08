@@ -52,6 +52,10 @@ func main() {
 	// Background watcher for Munis QR payments and payment request expiry
 	go qrSvc.Run(context.Background())
 
+	// Sessions whose exit was never recorded are cancelled after
+	// STALE_SESSION_HOURS (checked every 10 min).
+	go sessionSvc.RunStaleSweep(context.Background(), time.Duration(cfg.StaleSessionHours)*time.Hour, 10*time.Minute)
+
 	// Camera / barrier online-offline checks
 	deviceMon := service.NewDeviceMonitor(repos.Camera, repos.Barrier, agentHub,
 		time.Duration(cfg.DeviceCheckSeconds)*time.Second)

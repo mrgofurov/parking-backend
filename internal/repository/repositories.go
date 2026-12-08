@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -500,6 +501,22 @@ type ParkingSessionRepository interface {
 	GetAverageDurationMinutes() (float64, error)
 	GetAverageDurationByBranch(branchID *uuid.UUID) (float64, error)
 	GetVehicleHistory(plate string) ([]domain.ParkingSession, error)
+	// ListActivePlates returns the open sessions of a branch (id and plate
+	// only), for matching a misread exit plate to the car's session.
+	ListActivePlates(branchID uuid.UUID) ([]domain.ParkingSession, error)
+	// ListActiveEnteredBefore returns open sessions that entered before t.
+	ListActiveEnteredBefore(t time.Time, limit int) ([]domain.ParkingSession, error)
+	// ListRecentlyClosedPlates returns the branch's sessions paid / completed
+	// since `since` (id and plate only).
+	ListRecentlyClosedPlates(branchID uuid.UUID, since time.Time) ([]domain.ParkingSession, error)
+	// CancelStaleIfActive cancels the session as stale (sets auto_cancelled_at,
+	// appends note) only while it is still ACTIVE and was not read at an exit
+	// after exitBefore; reports whether it did.
+	CancelStaleIfActive(id uuid.UUID, note string, at, exitBefore time.Time) (bool, error)
+	// ReviveAutoCancelled reopens plate's latest session if it is one the
+	// stale sweep cancelled since `since` and no later session of the plate
+	// exists; reports whether it did.
+	ReviveAutoCancelled(plate string, since time.Time) (bool, error)
 }
 
 type parkingSessionRepo struct {
@@ -525,6 +542,68 @@ func (r *parkingSessionRepo) UpdateIfActive(session *domain.ParkingSession) (boo
 		Where("id = ? AND status = ?", session.ID, domain.SessionActive).
 		Select("*").Omit("Tariff", "Client", "Payments").
 		Updates(session)
+	return res.RowsAffected == 1, res.Error
+}
+
+func (r *parkingSessionRepo) ListActivePlates(branchID uuid.UUID) ([]domain.ParkingSession, error) {
+	var sessions []domain.ParkingSession
+	err := r.db.Select("id", "plate_number", "branch_id", "entry_time").
+		Where("branch_id = ? AND status = ?", branchID, domain.SessionActive).
+		Find(&sessions).Error
+	return sessions, err
+}
+
+func (r *parkingSessionRepo) ListActiveEnteredBefore(t time.Time, limit int) ([]domain.ParkingSession, error) {
+	var sessions []domain.ParkingSession
+	err := r.db.Where("status = ? AND entry_time < ?", domain.SessionActive, t).
+		Order("entry_time asc").Limit(limit).
+		Find(&sessions).Error
+	return sessions, err
+}
+
+func (r *parkingSessionRepo) ListRecentlyClosedPlates(branchID uuid.UUID, since time.Time) ([]domain.ParkingSession, error) {
+	var sessions []domain.ParkingSession
+	err := r.db.Select("id", "plate_number").
+		Where("branch_id = ? AND status IN ? AND updated_at >= ?", branchID,
+			[]domain.SessionStatus{domain.SessionPaid, domain.SessionCompleted}, since).
+		Find(&sessions).Error
+	return sessions, err
+}
+
+func (r *parkingSessionRepo) CancelStaleIfActive(id uuid.UUID, note string, at, exitBefore time.Time) (bool, error) {
+	res := r.db.Model(&domain.ParkingSession{}).
+		Where("id = ? AND status = ? AND (exit_time IS NULL OR exit_time < ?)", id, domain.SessionActive, exitBefore).
+		Updates(map[string]interface{}{
+			"status":            domain.SessionCancelled,
+			"auto_cancelled_at": at,
+			"notes":             gorm.Expr("COALESCE(notes, '') || ?", note),
+			"updated_at":        at,
+		})
+	return res.RowsAffected == 1, res.Error
+}
+
+func (r *parkingSessionRepo) ReviveAutoCancelled(plate string, since time.Time) (bool, error) {
+	cleanPlate := strings.ToUpper(strings.ReplaceAll(plate, " ", ""))
+	var latest domain.ParkingSession
+	err := r.db.Where("REPLACE(UPPER(plate_number), ' ', '') = ?", cleanPlate).
+		Order("entry_time desc").First(&latest).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if latest.Status != domain.SessionCancelled || latest.AutoCancelledAt == nil || latest.AutoCancelledAt.Before(since) {
+		return false, nil
+	}
+	res := r.db.Model(&domain.ParkingSession{}).
+		Where("id = ? AND status = ? AND auto_cancelled_at IS NOT NULL", latest.ID, domain.SessionCancelled).
+		Updates(map[string]interface{}{
+			"status":            domain.SessionActive,
+			"auto_cancelled_at": nil,
+			"notes":             gorm.Expr("COALESCE(notes, '') || ?", " [Chiqishda qayta tiklandi]"),
+			"updated_at":        time.Now(),
+		})
 	return res.RowsAffected == 1, res.Error
 }
 

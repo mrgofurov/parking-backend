@@ -284,6 +284,16 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		return res, nil
 	}
 
+	// A misread exit plate (no session of its own) is taken as the one open
+	// session it clearly belongs to (plate_match.go), before the plate lock,
+	// debounce and lane queue, so all of them see the car's real plate.
+	readAs := ""
+	if direction == domain.DirectionExit {
+		if p := s.resolveExitPlate(cleanPlate, branch, cam); p != cleanPlate {
+			readAs, cleanPlate = cleanPlate, p
+		}
+	}
+
 	eventTime := time.Now()
 	if req.Timestamp != nil && !req.Timestamp.IsZero() && time.Since(*req.Timestamp) < 10*time.Minute && time.Until(*req.Timestamp) < time.Minute {
 		eventTime = *req.Timestamp // trust device clocks only when sane
@@ -346,7 +356,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		}()
 	}
 
-	lane := laneCtx{cam: cam, camID: camID, barrierID: barrierID, branch: branch, direction: direction}
+	lane := laneCtx{cam: cam, camID: camID, barrierID: barrierID, branch: branch, direction: direction, readAs: readAs}
 	var res *ANPRProcessResult
 	if direction == domain.DirectionEntry {
 		res, err = s.handleEntry(cleanPlate, lane, client, snapshotPath, eventTime)
@@ -403,6 +413,9 @@ type laneCtx struct {
 	// waited: how long it stood in the queue. A car that paid meanwhile must
 	// not run out of its exit grace there.
 	waited time.Duration
+	// readAs: the plate the camera actually read when it was matched to this
+	// session's plate (resolveExitPlate); noted on the session.
+	readAs string
 }
 
 func (s *anprService) openLane(l laneCtx, reason string) (bool, string) {
@@ -511,7 +524,7 @@ func (s *anprService) handleExit(
 	snapshotPath string,
 	exitTime time.Time,
 ) (*ANPRProcessResult, error) {
-	session, err := s.repos.ParkingSession.FindActiveByPlate(plate)
+	session, err := s.activeOrRevived(plate)
 	if err != nil || session == nil {
 		// Paid moments ago (operator / earlier QR)? Let it out.
 		grace := time.Duration(s.cfg.ExitGraceMinutes) * time.Minute
@@ -574,6 +587,9 @@ func (s *anprService) handleExit(
 	}
 	session.UpdatedAt = time.Now()
 	session.Payments = nil
+	if note := fmt.Sprintf(" [Chiqishda %s deb o'qildi]", l.readAs); l.readAs != "" && !strings.Contains(session.Notes, note) {
+		session.Notes += note
+	}
 
 	// Case 1: nothing to pay
 	if session.FinalFee == 0 {

@@ -133,6 +133,22 @@ func (d *DisplayService) NoteHeldPayment(cam *domain.Camera, plate string) {
 	d.mu.Unlock()
 }
 
+// HeldPaymentPlates: the plates of cam's lane that paid but were not let out.
+func (d *DisplayService) HeldPaymentPlates(cam *domain.Camera) []string {
+	if d == nil || cam == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []string
+	for p, at := range d.heldPaid[cam.ID] {
+		if time.Since(at) <= heldPaymentTTL {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // HasHeldPayment: plate paid at the cashier but has not been let out yet.
 // Such a car is not "just left" even though its session has an exit time.
 func (d *DisplayService) HasHeldPayment(cam *domain.Camera, plate string) bool {

@@ -187,8 +187,9 @@ func TestExitQueueUnknownPlateDoesNotBlock(t *testing.T) {
 	e := newExitEnv(t)
 	e.parked(t, "01A111AA", 2*time.Hour)
 
-	e.read(t, "01A111AB") // misread
-	e.screen(t, DisplayNoSession, "01A111AB")
+	// A misread too far off to be matched to A's session (plate_match.go).
+	e.read(t, "01A111XY")
+	e.screen(t, DisplayNoSession, "01A111XY")
 	if res := e.read(t, "01A111AA"); res.Queued {
 		t.Fatalf("queued behind a misread: %+v", res)
 	}
@@ -392,8 +393,8 @@ func TestExitQueueManualOpenAfterHeldPaymentKeepsQR(t *testing.T) {
 	b := e.parked(t, "01B222BB", 2*time.Hour)
 	e.parked(t, "01A111AA", 2*time.Hour)
 
-	e.read(t, "01B222BX") // misread of B
-	e.screen(t, DisplayNoSession, "01B222BX")
+	e.read(t, "01B222XY") // misread of B, too far off to be matched to it
+	e.screen(t, DisplayNoSession, "01B222XY")
 	e.read(t, "01A111AA")
 	e.screen(t, DisplayPaymentRequired, "01A111AA")
 

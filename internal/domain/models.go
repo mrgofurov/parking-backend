@@ -320,9 +320,13 @@ type ParkingSession struct {
 	FinalFee       float64       `gorm:"default:0" json:"final_fee"`       // In UZS
 	Status         SessionStatus `gorm:"default:'ACTIVE';index" json:"status"`
 	Notes          string        `json:"notes"`
-	Payments       []Payment     `gorm:"foreignKey:SessionID" json:"payments,omitempty"`
-	CreatedAt      time.Time     `json:"created_at"`
-	UpdatedAt      time.Time     `json:"updated_at"`
+	// AutoCancelledAt: cancelled by the stale-session sweep (still ACTIVE
+	// STALE_SESSION_HOURS after entry). Such a session is reopened when its
+	// car is read at an exit after all: a real long stay is billed, not lost.
+	AutoCancelledAt *time.Time `gorm:"index" json:"auto_cancelled_at,omitempty"`
+	Payments        []Payment  `gorm:"foreignKey:SessionID" json:"payments,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 type PaymentMethod string
