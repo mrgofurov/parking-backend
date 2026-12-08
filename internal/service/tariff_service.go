@@ -96,19 +96,14 @@ func (s *tariffService) CalculateFee(tariff *domain.Tariff, client *domain.Clien
 	// Hourly fee
 	calcFee := float64(billableHours) * tariff.HourlyPrice
 
-	// Daily cap logic (1 day = 1440 min)
-	if tariff.DailyMaxPrice > 0 {
-		days := durationMin / 1440
-		remHours := int(math.Ceil(float64(durationMin%1440) / 60.0))
-		cappedDayFee := float64(days) * tariff.DailyMaxPrice
-		remFee := float64(remHours) * tariff.HourlyPrice
-		if remFee > tariff.DailyMaxPrice {
-			remFee = tariff.DailyMaxPrice
-		}
-		totalCapped := cappedDayFee + remFee
-		if totalCapped < calcFee {
-			calcFee = totalCapped
-		}
+	// The tariff's daily maximum caps the whole stay, however many days it
+	// lasted (business rule, 2026-12-08): cars whose exit was never recorded
+	// came back days later and were asked 300 000+ UZS when the cap was added
+	// once per day.
+	capped := false
+	if tariff.DailyMaxPrice > 0 && calcFee > tariff.DailyMaxPrice {
+		calcFee = tariff.DailyMaxPrice
+		capped = true
 	}
 
 	// 4. Percentage discount if applicable
@@ -123,6 +118,9 @@ func (s *tariffService) CalculateFee(tariff *domain.Tariff, client *domain.Clien
 	}
 
 	desc := fmt.Sprintf("%d soat uchun hisoblandi (%s so'm/soat)", billableHours, formatNumber(tariff.HourlyPrice))
+	if capped {
+		desc = fmt.Sprintf("%d soat, maksimal summa %s so'm", billableHours, formatNumber(tariff.DailyMaxPrice))
+	}
 	if discountAmount > 0 {
 		desc += fmt.Sprintf(" - %.0f%% chegirma", client.DiscountValue)
 	}

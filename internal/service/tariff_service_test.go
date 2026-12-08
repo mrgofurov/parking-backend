@@ -109,3 +109,30 @@ func TestCalculateFee_DailyMaxCap(t *testing.T) {
 		t.Errorf("Expected 30000 UZS daily cap, got %.0f", res.FinalFee)
 	}
 }
+
+// However long the stay, the fee never exceeds the tariff's daily maximum: a
+// car whose exit was missed and that leaves days later pays 60 000, not
+// 60 000 per day.
+func TestCalculateFee_MultiDayStayCappedAtDailyMax(t *testing.T) {
+	svc := NewTariffService(nil)
+	tariff := &domain.Tariff{FreeMinutes: 15, HourlyPrice: 10000, DailyMaxPrice: 60000}
+	for _, min := range []int{1440, 1441, 26 * 60, 3 * 1440, 30 * 1440} {
+		if res := svc.CalculateFee(tariff, nil, min); res.FinalFee != 60000 {
+			t.Errorf("%d min: got %.0f, want 60000 (%s)", min, res.FinalFee, res.Description)
+		}
+	}
+	// Below the cap the hourly price applies as before: 2 h 15 min → 2 h.
+	if res := svc.CalculateFee(tariff, nil, 135); res.FinalFee != 20000 {
+		t.Errorf("135 min: got %.0f, want 20000", res.FinalFee)
+	}
+	// A percentage discount applies to the capped fee.
+	client := &domain.Client{DiscountType: domain.DiscountPercent, DiscountValue: 50}
+	if res := svc.CalculateFee(tariff, client, 3*1440); res.FinalFee != 30000 {
+		t.Errorf("3 days, 50%%: got %.0f, want 30000", res.FinalFee)
+	}
+	// No cap set: hourly for the whole stay.
+	tariff.DailyMaxPrice = 0
+	if res := svc.CalculateFee(tariff, nil, 1440); res.FinalFee != 240000 {
+		t.Errorf("no cap, 24 h: got %.0f, want 240000", res.FinalFee)
+	}
+}
