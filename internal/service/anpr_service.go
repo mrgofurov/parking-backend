@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/smart-parking/parking-backend/internal/config"
 	"github.com/smart-parking/parking-backend/internal/domain"
 	"github.com/smart-parking/parking-backend/internal/repository"
+	"gorm.io/gorm"
 )
 
 // ANPREventRequest is a plate read from any source: Hikvision ANPR camera,
@@ -544,6 +546,15 @@ func (s *anprService) handleExit(
 			}
 		}
 
+		// Business rule (2026-12-08): a car with no recorded entry is let out
+		// free rather than left waiting for an operator. Only a real Uzbek
+		// plate (not the camera's own "CAMERA01" text, not a fragment) and
+		// only when the database really has no session for it — a failed
+		// lookup must not let a paying car out for free.
+		if s.cfg.ExitOpenUnknown && errors.Is(err, gorm.ErrRecordNotFound) && isUzbekPlate(plate) {
+			return s.letOutUnknown(plate, l, snapshotPath, exitTime), nil
+		}
+
 		log.Printf("[ANPR] Warning: Exit detected for plate %s, but no active entry session found!\n", plate)
 		s.display.Set(l.cam, DisplayState{State: DisplayNoSession, PlateNumber: plate,
 			Message: "Kirish qayd etilmagan. Iltimos, operatorga murojaat qiling."})
@@ -713,6 +724,58 @@ const (
 	waitForBarrierMsg = "Shlagbaum ochilishini kuting. Ochilmasa, operatorga murojaat qiling."
 	alreadyClosedMsg  = "Sessiya allaqachon yopilgan, to'lov talab qilinmaydi"
 )
+
+// Uzbek plate formats (as capture-service's normalizer): private
+// 01A123BC, legal 01123ABC, special 01H012727.
+var uzbekPlateRe = regexp.MustCompile(`^\d{2}([A-Z]\d{3}[A-Z]{2}|\d{3}[A-Z]{3}|[A-Z]{1,2}\d{4,6})$`)
+
+func isUzbekPlate(p string) bool { return uzbekPlateRe.MatchString(p) }
+
+// letOutUnknown opens the exit for a car with no recorded entry
+// (EXIT_OPEN_UNKNOWN). A closed, free session is written for it: the operator
+// sees which cars left without an entry, and the usual reopen guard / exit
+// grace stop a second read of the car from opening the barrier again.
+func (s *anprService) letOutUnknown(plate string, l laneCtx, snapshotPath string, exitTime time.Time) *ANPRProcessResult {
+	ses := &domain.ParkingSession{
+		ID:           uuid.New(),
+		SessionCode:  generateSessionCode(),
+		BranchID:     l.branch.ID,
+		PlateNumber:  plate,
+		EntryTime:    exitTime,
+		ExitTime:     &exitTime,
+		ExitCameraID: l.camID,
+		ExitSnapshot: snapshotPath,
+		Status:       domain.SessionCompleted,
+		Notes:        " [Kirish qayd etilmagan — chiqishda bepul ochildi]",
+		CreatedAt:    exitTime,
+		UpdatedAt:    time.Now(),
+	}
+	if tariff, err := s.repos.Tariff.GetDefault(); err == nil && tariff != nil {
+		ses.TariffID = tariff.ID
+	}
+	if err := s.repos.ParkingSession.Create(ses); err != nil {
+		// The car is still let out: a stuck car is the worse failure.
+		log.Printf("[ANPR] %s: kirishsiz chiqish yozuvi saqlanmadi: %v\n", plate, err)
+		ses = nil
+	}
+	opened, barrierErr := s.openLane(l, "Kirish qayd etilmagan, bepul chiqish: "+plate)
+	log.Printf("[ANPR] EXIT UNKNOWN: %s — kirish qayd etilmagan, bepul chiqarildi (barrier opened: %v)\n", plate, opened)
+	s.hub.Broadcast(WSEventExitUnknown, map[string]interface{}{
+		"plate_number":   plate,
+		"branch_id":      l.branch.ID,
+		"camera_id":      l.camID,
+		"snapshot":       snapshotPath,
+		"time":           exitTime,
+		"barrier_opened": opened,
+	})
+	s.showLetOut(l.cam, opened, DisplayState{State: DisplayFree, PlateNumber: plate, ExitTime: &exitTime,
+		Message: "Oq yo'l!"})
+	msg := "Kirish qayd etilmagan — shlagbaum ochildi (bepul)"
+	if !opened {
+		msg = "Kirish qayd etilmagan, lekin shlagbaum ochilmadi: " + barrierErr
+	}
+	return &ANPRProcessResult{Session: ses, BarrierOpened: opened, BarrierError: barrierErr, Message: msg}
+}
 
 // letOutPaid opens the lane for a car whose session is closed already.
 func (s *anprService) letOutPaid(plate string, l laneCtx, closed *domain.ParkingSession) *ANPRProcessResult {

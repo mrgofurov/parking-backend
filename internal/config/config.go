@@ -57,7 +57,11 @@ type Config struct {
 	// StaleSessionHours: a session still ACTIVE this long after entry is
 	// cancelled automatically (its exit was never recorded: misread, let out
 	// by hand, or a bogus entry read). 0 turns it off.
-	StaleSessionHours  int
+	StaleSessionHours int
+	// ExitOpenUnknown: an exit read of a real Uzbek plate with no session is
+	// let out free (a closed record is written) instead of the "entry not
+	// recorded" screen. Business rule since 2026-12-08: cars must not wait.
+	ExitOpenUnknown    bool
 	PaymentPollSeconds int // how often pending Munis payments are checked
 
 	// Munis (UzQR). Mode: "live" | "mock" | "off". Empty = live when configured, else off.
@@ -132,6 +136,7 @@ func LoadConfig() *Config {
 		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
 		PaymentPollSeconds:    getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
 		StaleSessionHours:     getEnvAsInt("STALE_SESSION_HOURS", 24),
+		ExitOpenUnknown:       getEnv("EXIT_OPEN_UNKNOWN", "true") != "false",
 
 		MunisMode:        getEnv("MUNIS_MODE", ""),
 		MunisApiURL:      getEnv("MUNIS_API_URL", ""),
