@@ -92,6 +92,7 @@ func SetupRoutes(
 	api.Post("/anpr/hikvision/:camera", h.ANPR.HikvisionEvent)
 	api.Get("/anpr/heartbeat", h.ANPR.Heartbeat)
 	api.Post("/anpr/lane-clear", h.ANPR.LaneClear)
+	api.Post("/anpr/entry-abandoned", h.ANPR.EntryAbandoned)
 	api.Get("/anpr/capture-cameras", h.ANPR.ListCaptureCameras)
 
 	// Customer-facing lane display (gate monitor has no login)
@@ -183,6 +184,7 @@ func SetupRoutes(
 	protected.Get("/cameras", h.Camera.ListCameras)
 	protected.Post("/cameras", adminMW, h.Camera.CreateCamera)
 	protected.Put("/cameras/:id", adminMW, h.Camera.UpdateCamera)
+	protected.Put("/cameras/:id/lane-geometry", adminMW, h.Camera.UpdateLaneGeometry)
 	protected.Post("/cameras/:id/ping", h.Camera.PingCamera)
 	protected.Get("/cameras/:id/frame", h.Camera.Frame)
 	protected.Delete("/cameras/:id", adminMW, h.Camera.DeleteCamera)

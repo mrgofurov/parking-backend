@@ -124,7 +124,14 @@ type Camera struct {
 	// "ip:port"); empty = no LED screen on this lane.
 	DisplayIP string `json:"display_ip"`
 	// DisplayRows: 4 (DS-TVL224-4-5Y) or 2 (the "2 Rows" variant).
-	DisplayRows   int          `gorm:"default:4" json:"display_rows"`
+	DisplayRows int `gorm:"default:4" json:"display_rows"`
+	// LaneZone: the road in front of the barrier (lane_geometry.go). The
+	// capture-service sends a plate only while the car stands in it. Empty:
+	// the whole frame.
+	LaneZone NormPoints `gorm:"type:text" json:"lane_zone"`
+	// ConfirmLine (entry cameras): a line just past the barrier. A car that
+	// drives back instead of crossing it gets its new session cancelled.
+	ConfirmLine   NormPoints   `gorm:"type:text" json:"confirm_line"`
 	Status        CameraStatus `gorm:"default:'ONLINE'" json:"status"`
 	LastHeartbeat time.Time    `json:"last_heartbeat"`
 	// Health: the device monitor's last connectivity check (not stored).

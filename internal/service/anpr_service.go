@@ -50,8 +50,11 @@ type ANPRProcessResult struct {
 	PaymentRequest  *domain.PaymentRequest `json:"payment_request,omitempty"`
 	Ignored         bool                   `json:"ignored,omitempty"`
 	// Queued: another car stands at the exit; this one is handled after it.
-	Queued  bool   `json:"queued,omitempty"`
-	Message string `json:"message"`
+	Queued bool `json:"queued,omitempty"`
+	// NewSession: this entry read opened a new session (the capture-service
+	// then watches whether the car really comes in).
+	NewSession bool   `json:"new_session,omitempty"`
+	Message    string `json:"message"`
 }
 
 type ANPRService interface {
@@ -60,6 +63,9 @@ type ANPRService interface {
 	// LaneClear: the camera sees no car any more; a payment / "no session"
 	// screen on its monitor goes back to the home screen.
 	LaneClear(idOrCode string) (bool, error)
+	// AbandonEntry: the capture-service saw the car turn back at the entry
+	// barrier; its new session is cancelled (entry_abandon.go).
+	AbandonEntry(req AbandonEntryRequest) (*AbandonEntryResult, error)
 	// ClearLaneByOperator: the operator saw the car at the monitor leave
 	// (the camera did not report it): its payment / "no session" / error
 	// screen goes home and the next queued car gets its turn. The barrier is
@@ -90,6 +96,10 @@ type anprService struct {
 	queueMu       sync.Mutex
 	exitLanes     map[uuid.UUID]*exitLane
 	queueNextWait time.Duration
+
+	// sessions read at the entry again after they were opened (entry_abandon.go)
+	reentryMu sync.Mutex
+	reentered map[uuid.UUID]time.Time
 }
 
 func NewANPRService(
@@ -450,6 +460,7 @@ func (s *anprService) handleEntry(
 	// keep the original session so the stay is still billed.
 	active, _ := s.repos.ParkingSession.FindActiveByPlate(plate)
 	if active != nil {
+		s.noteEntryReadAgain(active.ID)
 		if s.withinReopenGuard(&active.EntryTime) {
 			// The same car seen again at the gate it just came through.
 			return &ANPRProcessResult{Session: active, Ignored: true,
@@ -515,6 +526,7 @@ func (s *anprService) handleEntry(
 		Session:       session,
 		BarrierOpened: opened,
 		BarrierError:  barrierErr,
+		NewSession:    true,
 		Message:       msg,
 	}, nil
 }

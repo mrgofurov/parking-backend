@@ -266,3 +266,33 @@ func (h *CameraHandler) DeleteCamera(c *fiber.Ctx) error {
 
 	return response.Success(c, nil, "Kamera o'chirildi")
 }
+
+type laneGeometryDTO struct {
+	LaneZone    domain.NormPoints `json:"lane_zone"`
+	ConfirmLine domain.NormPoints `json:"confirm_line"`
+}
+
+// UpdateLaneGeometry stores the zone / confirm line drawn on a live frame.
+// Kept apart from UpdateCamera, whose full-object form would wipe them.
+func (h *CameraHandler) UpdateLaneGeometry(c *fiber.Ctx) error {
+	id, err := uuid.Parse(c.Params("id"))
+	if err != nil {
+		return response.Error(c, fiber.StatusBadRequest, "Yaroqsiz ID")
+	}
+	cam, err := h.repo.GetByID(id)
+	if err != nil {
+		return response.Error(c, fiber.StatusNotFound, "Kamera topilmadi")
+	}
+	var dto laneGeometryDTO
+	if err := c.BodyParser(&dto); err != nil {
+		return response.Error(c, fiber.StatusBadRequest, "Ma'lumotlar formati noto'g'ri")
+	}
+	if err := domain.ValidateLaneGeometry(cam.Direction, dto.LaneZone, dto.ConfirmLine); err != nil {
+		return response.Error(c, fiber.StatusBadRequest, err.Error())
+	}
+	if err := h.repo.UpdateLaneGeometry(cam.ID, dto.LaneZone, dto.ConfirmLine); err != nil {
+		return response.Error(c, fiber.StatusInternalServerError, err.Error())
+	}
+	cam.LaneZone, cam.ConfirmLine = dto.LaneZone, dto.ConfirmLine
+	return response.Success(c, cam, "Zona saqlandi")
+}

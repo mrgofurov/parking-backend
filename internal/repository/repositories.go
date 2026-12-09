@@ -155,6 +155,8 @@ type CameraRepository interface {
 	UpdateHeartbeat(id uuid.UUID) error
 	// SetStatus records the device monitor's verdict (ONLINE / OFFLINE).
 	SetStatus(id uuid.UUID, status domain.CameraStatus) error
+	// UpdateLaneGeometry stores the zone and confirm line the admin drew.
+	UpdateLaneGeometry(id uuid.UUID, zone, line domain.NormPoints) error
 	Delete(id uuid.UUID) error
 }
 
@@ -206,8 +208,18 @@ func (r *cameraRepo) Create(cam *domain.Camera) error {
 	return r.db.Create(cam).Error
 }
 
+// Update saves the camera form. The lane geometry has its own save
+// (UpdateLaneGeometry): an older copy from the form must not overwrite it.
 func (r *cameraRepo) Update(cam *domain.Camera) error {
-	return r.db.Save(cam).Error
+	return r.db.Omit("lane_zone", "confirm_line").Save(cam).Error
+}
+
+func (r *cameraRepo) UpdateLaneGeometry(id uuid.UUID, zone, line domain.NormPoints) error {
+	return r.db.Model(&domain.Camera{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"lane_zone":    zone,
+		"confirm_line": line,
+		"updated_at":   time.Now(),
+	}).Error
 }
 
 func (r *cameraRepo) UpdateHeartbeat(id uuid.UUID) error {
@@ -491,6 +503,9 @@ type ParkingSessionRepository interface {
 	UpdateIfActive(session *domain.ParkingSession) (bool, error)
 	GetByID(id uuid.UUID) (*domain.ParkingSession, error)
 	GetBySessionCode(code string) (*domain.ParkingSession, error)
+	// CancelAbandonedEntry cancels a session whose car turned back at the
+	// entry barrier: only while it is ACTIVE, has no exit and no PENDING QR.
+	CancelAbandonedEntry(id uuid.UUID, note string, at time.Time) (bool, error)
 	FindActiveByPlate(plate string) (*domain.ParkingSession, error)
 	FindRecentlyClosedByPlate(plate string, since time.Time) (*domain.ParkingSession, error)
 	List(filter SessionFilter) ([]domain.ParkingSession, int64, error)
@@ -611,6 +626,19 @@ func (r *parkingSessionRepo) GetByID(id uuid.UUID) (*domain.ParkingSession, erro
 	var session domain.ParkingSession
 	err := r.db.Preload("Tariff").Preload("Client").Preload("Payments").First(&session, "id = ?", id).Error
 	return &session, err
+}
+
+func (r *parkingSessionRepo) CancelAbandonedEntry(id uuid.UUID, note string, at time.Time) (bool, error) {
+	res := r.db.Model(&domain.ParkingSession{}).
+		Where("id = ? AND status = ? AND exit_time IS NULL", id, domain.SessionActive).
+		Where("NOT EXISTS (SELECT 1 FROM payment_requests p WHERE p.session_id = parking_sessions.id AND p.status = ?)",
+			domain.PaymentRequestPending).
+		Updates(map[string]interface{}{
+			"status":     domain.SessionCancelled,
+			"notes":      gorm.Expr("COALESCE(notes, '') || ?", note),
+			"updated_at": at,
+		})
+	return res.RowsAffected == 1, res.Error
 }
 
 func (r *parkingSessionRepo) GetBySessionCode(code string) (*domain.ParkingSession, error) {

@@ -218,12 +218,46 @@ func (h *ANPRHandler) ListCaptureCameras(c *fiber.Ctx) error {
 		Direction domain.DirectionType `json:"direction"`
 		RTSPUrl   string               `json:"rtsp_url"`
 		BranchID  uuid.UUID            `json:"branch_id"`
+		// Drawn in the admin panel; [] = not drawn.
+		LaneZone    domain.NormPoints `json:"lane_zone"`
+		ConfirmLine domain.NormPoints `json:"confirm_line"`
 	}
 	out := []capCam{}
 	for _, cam := range cams {
 		if cam.Source == domain.CameraSourceCapture {
-			out = append(out, capCam{cam.ID, cam.Code, cam.Name, cam.Direction, cam.EffectiveRTSPURL(), cam.BranchID})
+			out = append(out, capCam{cam.ID, cam.Code, cam.Name, cam.Direction, cam.EffectiveRTSPURL(), cam.BranchID,
+				nonNil(cam.LaneZone), nonNil(cam.ConfirmLine)})
 		}
 	}
 	return response.Success(c, out)
+}
+
+func nonNil(ps domain.NormPoints) domain.NormPoints {
+	if ps == nil {
+		return domain.NormPoints{}
+	}
+	return ps
+}
+
+// EntryAbandoned: the capture-service saw a car turn back at the entry
+// barrier (confirm line). It cancels billing, so it is refused when no
+// ANPR_WEBHOOK_TOKEN is set (the endpoint is on the public API domain).
+// Cases that do not apply answer 200 {cancelled:false}: the agent's offline
+// queue stops replaying at the first failed call.
+func (h *ANPRHandler) EntryAbandoned(c *fiber.Ctx) error {
+	if h.cfg.ANPRWebhookToken == "" {
+		return response.Error(c, fiber.StatusForbidden, "ANPR_WEBHOOK_TOKEN sozlanmagan")
+	}
+	if !h.tokenOK(c) {
+		return response.Error(c, fiber.StatusUnauthorized, "ANPR token noto'g'ri")
+	}
+	var req service.AbandonEntryRequest
+	if err := c.BodyParser(&req); err != nil {
+		return response.Success(c, service.AbandonEntryResult{Reason: "so'rov formati noto'g'ri"}, "")
+	}
+	res, err := h.anprSvc.AbandonEntry(req)
+	if err != nil {
+		return response.Error(c, fiber.StatusInternalServerError, err.Error())
+	}
+	return response.Success(c, res, "")
 }
