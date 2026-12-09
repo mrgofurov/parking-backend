@@ -139,8 +139,9 @@ func bestPlateMatch(read string, sessions []domain.ParkingSession, others ...str
 
 // resolveExitPlate returns the plate of the open session an exit read most
 // likely belongs to, or plate itself. Only a read that finds nothing by its
-// own plate is changed: no open session, no session closed within the exit
-// grace / reopen guard (a paid car driving out) and no held payment.
+// own plate is changed: no open session, no session closed within
+// max(REOPEN_GUARD_SECONDS, EXIT_GRACE_MINUTES) (a paid car driving out) and
+// no held payment.
 func (s *anprService) resolveExitPlate(plate string, branch *domain.Branch, cam *domain.Camera) string {
 	if branch == nil {
 		return plate

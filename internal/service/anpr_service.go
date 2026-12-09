@@ -33,6 +33,10 @@ type ANPREventRequest struct {
 	SnapshotURL    string               `json:"snapshot_url,omitempty"`
 	BranchID       *uuid.UUID           `json:"branch_id,omitempty"` // simulator: branch when no camera given
 	Source         string               `json:"source,omitempty"`
+	// Resend: capture-service sends an exit car again because it still
+	// stands at the barrier after its open. Skips the debounce and the
+	// open-cycle check; the car is let out again.
+	Resend bool `json:"resend,omitempty"`
 
 	// Set by trusted callers (Hikvision handler) — never from JSON.
 	Camera        *domain.Camera `json:"-"`
@@ -210,8 +214,44 @@ func (s *anprService) isDuplicate(key string, now time.Time) bool {
 	return false
 }
 
+// laneOpenCycle: the current open cycle of the barrier of cam's lane (left 0
+// = none, or unknown).
+func (s *anprService) laneOpenCycle(cam *domain.Camera) (started time.Time, left time.Duration) {
+	if cam == nil || s.barrierSvc == nil {
+		return time.Time{}, 0
+	}
+	b, err := s.barrierSvc.ResolveLaneBarrier(cam.BranchID, cam.Direction, cam.BarrierID)
+	if err != nil || b == nil {
+		return time.Time{}, 0
+	}
+	return s.barrierSvc.OpenCycle(b.ID)
+}
+
+func (s *anprService) laneOpenLeft(cam *domain.Camera) time.Duration {
+	_, left := s.laneOpenCycle(cam)
+	return left
+}
+
+// cycleSlack: a session is closed a moment before the open it triggers.
+const cycleSlack = 5 * time.Second
+
+// letOutBy: the closed session was let out by the open cycle that started at
+// started — the arm is up for this very car (vs. a car paid at the cashier
+// earlier that drives up while the arm is up for someone else).
+func letOutBy(closed *domain.ParkingSession, started time.Time) bool {
+	return closed != nil && !started.IsZero() && !closed.UpdatedAt.Before(started.Add(-cycleSlack))
+}
+
+// resendMaxAge: a resend is about the car standing at the barrier now. One
+// replayed late (from the agent's offline queue) would open the barrier for
+// whoever stands there then.
+const resendMaxAge = 10 * time.Second
+
 // withinReopenGuard: t (an entry or exit) is so recent that a camera seeing
-// the car again is the same pass, not a new arrival.
+// the car again is the same pass, not a new arrival. At the exit it only tells
+// a car driving out from one arriving while another car's QR is up
+// (enqueueIfBehind): a car read again with the lane free has not left and is
+// let out (handleExit).
 func (s *anprService) withinReopenGuard(t *time.Time) bool {
 	if t == nil || s.cfg.ReopenGuardSeconds <= 0 {
 		return false
@@ -323,7 +363,16 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 	if camID != nil {
 		laneKey = camID.String()
 	}
-	if s.isDuplicate(cleanPlate+":"+laneKey, time.Now()) {
+	resend := req.Resend && direction == domain.DirectionExit
+	if resend && (req.Timestamp == nil || time.Since(*req.Timestamp) > resendMaxAge) {
+		log.Printf("[ANPR] %s: kechikkan qayta yuborish e'tiborga olinmadi\n", cleanPlate)
+		return &ANPRProcessResult{Ignored: true, CameraID: camID, Direction: direction,
+			Message: "Qayta yuborish kechikkan, e'tiborga olinmadi"}, nil
+	}
+	if resend {
+		log.Printf("[ANPR] %s: chiqishda shlagbaum oldida hali turibdi — qayta yuborildi\n", cleanPlate)
+	}
+	if !resend && s.isDuplicate(cleanPlate+":"+laneKey, time.Now()) {
 		log.Printf("[ANPR] Duplicate event ignored for %s (%s)\n", cleanPlate, direction)
 		active, _ := s.repos.ParkingSession.FindActiveByPlate(cleanPlate)
 		return &ANPRProcessResult{Session: active, Ignored: true, CameraID: camID, Direction: direction,
@@ -368,7 +417,8 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		}()
 	}
 
-	lane := laneCtx{cam: cam, camID: camID, barrierID: barrierID, branch: branch, direction: direction, readAs: readAs}
+	lane := laneCtx{cam: cam, camID: camID, barrierID: barrierID, branch: branch, direction: direction, readAs: readAs,
+		resend: resend}
 	var res *ANPRProcessResult
 	if direction == domain.DirectionEntry {
 		res, err = s.handleEntry(cleanPlate, lane, client, snapshotPath, eventTime)
@@ -419,9 +469,18 @@ type laneCtx struct {
 	barrierID *uuid.UUID
 	branch    *domain.Branch
 	direction domain.DirectionType
-	// fromQueue: the car waited behind another one and has not passed yet,
-	// so the reopen guard (car seen again right after its exit) is wrong.
+	// fromQueue: the car waited behind another one and has not passed yet:
+	// its open must not be skipped as a repeat.
 	fromQueue bool
+	// resend: capture-service saw the car still standing at the barrier
+	// after its open (ANPREventRequest.Resend).
+	resend bool
+	// retryTurn: another try of a queued car whose turn failed. It stood at
+	// the barrier with the lane free, so if its session was closed after it
+	// was queued (queuedAt), the payment that closed it has opened the
+	// barrier for it.
+	retryTurn bool
+	queuedAt  time.Time
 	// waited: how long it stood in the queue. A car that paid meanwhile must
 	// not run out of its exit grace there.
 	waited time.Duration
@@ -547,12 +606,21 @@ func (s *anprService) handleExit(
 		}
 		if grace > 0 {
 			if recent, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-grace-l.waited)); err == nil && recent != nil {
-				// A held payment (paid while another car's QR was up) never
-				// opened the barrier: its exit time is not a real exit.
-				if !l.fromQueue && !s.display.HasHeldPayment(l.cam, plate) && s.withinReopenGuard(recent.ExitTime) {
-					// Seen again right after its exit / payment opened the barrier.
+				// Read again after it was let out: it has not left (business
+				// rule 2026-12-09 — the 90 s reopen guard kept a car whose open
+				// did nothing at a closed barrier). Only while the arm is still
+				// up is a repeat skipped: an open then does nothing, and the
+				// read is of the car passing under it. A held payment never
+				// opened the barrier, so it is not a repeat.
+				held := s.display.HasHeldPayment(l.cam, plate)
+				if started, left := s.laneOpenCycle(l.cam); !l.fromQueue && !l.resend && !held && left > 0 && letOutBy(recent, started) {
 					return &ANPRProcessResult{Session: recent, Ignored: true,
-						Message: "Avtomobil hozirgina chiqqan, shlagbaum qayta ochilmadi"}, nil
+						Message: "Shlagbaum hali ochiq, qayta ochilmadi"}, nil
+				}
+				if l.retryTurn && !held && recent.UpdatedAt.After(l.queuedAt) {
+					log.Printf("[ANPR] %s: navbatdagi turi kutilayotganda to'lov bilan chiqarilgan — qayta ochilmadi\n", plate)
+					return &ANPRProcessResult{Session: recent, Ignored: true,
+						Message: "To'lov bilan chiqarilgan, shlagbaum qayta ochilmadi"}, nil
 				}
 				return s.letOutPaid(plate, l, recent), nil
 			}
@@ -745,8 +813,9 @@ func isUzbekPlate(p string) bool { return uzbekPlateRe.MatchString(p) }
 
 // letOutUnknown opens the exit for a car with no recorded entry
 // (EXIT_OPEN_UNKNOWN). A closed, free session is written for it: the operator
-// sees which cars left without an entry, and the usual reopen guard / exit
-// grace stop a second read of the car from opening the barrier again.
+// sees which cars left without an entry, and a second read of the car is
+// handled like any car let out (handleExit: skipped while the arm is still up,
+// let out again after that).
 func (s *anprService) letOutUnknown(plate string, l laneCtx, snapshotPath string, exitTime time.Time) *ANPRProcessResult {
 	ses := &domain.ParkingSession{
 		ID:           uuid.New(),

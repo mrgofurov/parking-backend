@@ -42,7 +42,7 @@ type queuedExit struct {
 	snapshot string
 	readAt   time.Time
 	// hadActive: the car had an open session when read, so it has not left
-	// yet and the reopen guard must not stop it when its turn comes.
+	// yet: its turn must not be skipped as a repeat (handleExit).
 	hadActive bool
 	failed    int // turns that ended with an error
 }
@@ -97,13 +97,21 @@ func (s *anprService) enqueueIfBehind(el *exitLane, cam *domain.Camera, plate, s
 	if !hasActive && s.display.HasHeldPayment(cam, plate) {
 		hasActive, known = true, true
 	}
-	justLeft := false
+	// letOut: its session is already closed (paid / free / let out) and the
+	// car owes nothing.
+	letOut, justLeft, waitCycle := false, false, time.Duration(0)
 	if !hasActive {
 		window := max(time.Duration(s.cfg.ReopenGuardSeconds)*time.Second, time.Duration(s.cfg.ExitGraceMinutes)*time.Minute)
 		r, err := s.repos.ParkingSession.FindRecentlyClosedByPlate(plate, time.Now().Add(-window))
 		if err == nil && r != nil {
 			known = true // paid before it drove up
+			letOut = true
 			justLeft = s.withinReopenGuard(r.ExitTime)
+			// The arm is up for another car (this one was paid earlier, at
+			// the cashier): its open now would do nothing.
+			if started, left := s.laneOpenCycle(cam); left > 0 && !letOutBy(r, started) {
+				waitCycle = left
+			}
 		}
 		known = known || lookupFailed(err)
 	}
@@ -118,18 +126,43 @@ func (s *anprService) enqueueIfBehind(el *exitLane, cam *domain.Camera, plate, s
 	}
 	held := s.display.HeldBy(cam) != ""
 	pruneLocked(el, time.Now())
-	if blocker == "" && len(el.queue) == 0 {
-		return nil
-	}
 
 	camID := cam.ID
 	res := &ANPRProcessResult{CameraID: &camID, Direction: domain.DirectionExit}
-	// Paid and seen again while driving out behind the open barrier: never
-	// queue it — its turn would reopen the barrier for whoever stands there.
-	if justLeft {
+	// Let out moments ago and another car's QR is up: that car stands at the
+	// barrier, so this read is of a car driving out in front of it. Opening
+	// would let the QR car out unpaid; queued, its turn would do the same
+	// later. (Paid longer ago — at the cashier — it is a car driving up now:
+	// it waits its turn below.)
+	if letOut && blocker != "" && justLeft {
 		res.Ignored = true
-		res.Message = "Avtomobil hozirgina chiqqan, shlagbaum qayta ochilmadi"
+		res.Message = fmt.Sprintf("Oldinda %s turibdi, shlagbaum qayta ochilmadi", blocker)
 		return res
+	}
+	if letOut && blocker == "" && !held {
+		// Only once: a queued read of it must not get a turn too.
+		for i, q := range el.queue {
+			if q.plate == plate {
+				el.queue = append(el.queue[:i], el.queue[i+1:]...)
+				break
+			}
+		}
+		if waitCycle > 0 {
+			// Its turn comes when the arm is down again.
+			el.queue = append([]queuedExit{{plate: plate, snapshot: snapshot, readAt: time.Now()}}, el.queue...)
+			log.Printf("[ANPR] %s: %s shlagbaum yopilishini kutmoqda\n", cam.Code, plate)
+			s.armDrainLocked(cam.ID, el, waitCycle)
+			res.Queued = true
+			res.Message = "Navbatda: shlagbaum yopilishi kutilmoqda"
+			return res
+		}
+		// Read again with nothing holding the lane: it is still at the
+		// barrier (its open did nothing — 2026-12-09, the arm was up for the
+		// car in front). It goes first, not behind the cars queued meanwhile.
+		return nil
+	}
+	if blocker == "" && len(el.queue) == 0 {
+		return nil
 	}
 	// The car in front misread: queued, it would get a turn of its own and the
 	// monitor would show "entry not recorded" to the next driver.
@@ -269,6 +302,13 @@ func (s *anprService) drainLane(camID uuid.UUID) {
 	if s.display.HeldBy(cam) != "" {
 		return // the release hook arms us again
 	}
+	// The arm is still up for the car in front: an open now does nothing and
+	// the arm comes down in front of this car (2026-12-09). Its turn comes
+	// when the open cycle is over.
+	if left := s.laneOpenLeft(cam); left > 0 {
+		s.scheduleDrain(camID, left)
+		return
+	}
 
 	s.queueMu.Lock()
 	el := s.exitLanes[camID]
@@ -291,6 +331,12 @@ func (s *anprService) drainLane(camID uuid.UUID) {
 	defer el.mu.Unlock()
 
 	if s.display.HeldBy(cam) != "" {
+		return
+	}
+	// Again under the lane lock: a live read may have opened the barrier
+	// for another car meanwhile.
+	if left := s.laneOpenLeft(cam); left > 0 {
+		s.scheduleDrain(camID, left)
 		return
 	}
 	s.queueMu.Lock()
@@ -326,10 +372,10 @@ func (s *anprService) handleQueued(cam *domain.Camera, q queuedExit) error {
 	}
 	id := cam.ID
 	// After a failed turn the car was at the barrier with the lane free: if its
-	// session is closed now, the payment has let it out and the reopen guard
-	// applies again.
+	// session is closed now, the payment has let it out (handleExit).
 	lane := laneCtx{cam: cam, camID: &id, barrierID: cam.BarrierID, branch: branch,
-		direction: domain.DirectionExit, fromQueue: q.hadActive && q.failed == 0, waited: time.Since(q.readAt)}
+		direction: domain.DirectionExit, fromQueue: q.hadActive && q.failed == 0, retryTurn: q.failed > 0,
+		queuedAt: q.readAt, waited: time.Since(q.readAt)}
 	_, err = s.handleExit(q.plate, lane, s.activeClient(q.plate), q.snapshot, time.Now())
 	return err
 }

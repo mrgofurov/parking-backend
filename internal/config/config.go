@@ -34,10 +34,14 @@ type Config struct {
 
 	// Exit flow
 	ExitGraceMinutes int // a session paid this recently opens the exit barrier without new charge
-	// ReopenGuardSeconds: a camera that keeps seeing the same car (still at the
-	// gate, or just past it) must not reopen the barrier again and again. A
-	// re-read that changes nothing (already inside / already paid) opens the
-	// barrier only if the entry / exit happened longer ago than this.
+	// ReopenGuardSeconds: entry — a car already inside read again opens the
+	// barrier only if it entered longer ago than this. Exit — it no longer
+	// stops anything (2026-12-09: a car whose open did nothing was refused for
+	// 90 s): a car let out and read again with the lane free has not left and
+	// is let out again, unless the arm is still up (the barrier's open cycle).
+	// At the exit it only tells a car driving out (let out this recently) from
+	// one arriving while another car's QR is up, and widens the misread-match
+	// window (plate_match.go).
 	ReopenGuardSeconds int
 	// StaleEventSeconds: a capture-service plate read older than this (by its
 	// own detection time) is logged and ignored — it neither opens a barrier

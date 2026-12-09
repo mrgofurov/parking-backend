@@ -30,10 +30,18 @@ func TestExitUnknownPlateIsLetOutFree(t *testing.T) {
 	}
 	e.screen(t, DisplayFree, "01B790MB")
 
-	// Seen again while driving out: not opened a second time.
+	// Seen again while the arm is still up for it: the read is of the car
+	// passing under it, nothing to open.
 	e.anpr.recentEvents = map[string]time.Time{}
+	e.openCycle(t, time.Minute)
 	if res := e.read(t, "01B790MB"); res.BarrierOpened || !res.Ignored {
 		t.Fatalf("second read: %+v", res)
+	}
+	// Seen again once the arm is down: it has not left — open again.
+	e.endOpenCycle()
+	e.anpr.recentEvents = map[string]time.Time{}
+	if res := e.read(t, "01B790MB"); !res.BarrierOpened || res.Ignored {
+		t.Fatalf("read after the arm came down: %+v", res)
 	}
 }
 

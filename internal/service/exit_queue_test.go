@@ -56,6 +56,8 @@ func newExitEnv(t *testing.T) *exitEnv {
 	hub := NewWebSocketHub()
 	display := NewDisplayService(hub, nil)
 	barrierSvc := NewBarrierService(repos.Barrier, hub, nil)
+	// The arm's open cycle: short, so queued cars follow quickly.
+	barrierSvc.(*barrierService).openCycle = 20 * time.Millisecond
 	pay := NewPaymentService(repos, barrierSvc, display, hub)
 	qr := NewQRPaymentService(cfg, repos, pay, display)
 	anpr := NewANPRService(cfg, repos, NewTariffService(repos.Tariff), barrierSvc, qr, display, hub).(*anprService)

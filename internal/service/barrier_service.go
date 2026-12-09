@@ -58,6 +58,11 @@ type BarrierService interface {
 	// barrier if any, otherwise the branch's barrier with that direction.
 	ResolveLaneBarrier(branchID uuid.UUID, direction domain.DirectionType, barrierID *uuid.UUID) (*domain.Barrier, error)
 	OpenForLane(branchID uuid.UUID, direction domain.DirectionType, barrierID *uuid.UUID, reason string) error
+	// OpenCycle: when the barrier's current open cycle started and how much
+	// longer it runs (left 0 = none). An open sent inside the cycle finds the
+	// arm already up and does nothing: the arm comes down behind the car it
+	// was raised for.
+	OpenCycle(barrierID uuid.UUID) (started time.Time, left time.Duration)
 	ListBarriers() ([]domain.Barrier, error)
 	GetByID(id uuid.UUID) (*domain.Barrier, error)
 	CreateBarrier(req CreateBarrierRequest) (*domain.Barrier, error)
@@ -73,6 +78,11 @@ type barrierService struct {
 	timers     map[uuid.UUID]*time.Timer
 	timersLock sync.Mutex
 	onOperator func(b domain.Barrier)
+	// cycleStarts / cycleEnds: each barrier's open cycle (guarded by timersLock).
+	cycleStarts map[uuid.UUID]time.Time
+	cycleEnds   map[uuid.UUID]time.Time
+	// openCycle: tests only; 0 = the barrier's AutoCloseSec.
+	openCycle time.Duration
 }
 
 // agentCommandTimeout covers a Hikvision pulse (1 s) plus its retries.
@@ -80,10 +90,12 @@ const agentCommandTimeout = 20 * time.Second
 
 func NewBarrierService(repo repository.BarrierRepository, hub *WebSocketHub, agents AgentExecutor) BarrierService {
 	return &barrierService{
-		repo:   repo,
-		hub:    hub,
-		agents: agents,
-		timers: make(map[uuid.UUID]*time.Timer),
+		repo:        repo,
+		hub:         hub,
+		agents:      agents,
+		timers:      make(map[uuid.UUID]*time.Timer),
+		cycleStarts: make(map[uuid.UUID]time.Time),
+		cycleEnds:   make(map[uuid.UUID]time.Time),
 	}
 }
 
@@ -186,6 +198,18 @@ func (s *barrierService) OpenBarrier(barrierID uuid.UUID, reason string) error {
 	autoSec := barrier.AutoCloseSec
 	if autoSec <= 0 {
 		autoSec = 10
+	}
+	// A new open cycle starts only when the last one is over: a pulse while
+	// the arm is up does nothing (2026-12-09: the drain opened for the next
+	// car 5 s after the paid car's open, the arm came down behind the paid
+	// car and the next car stood at a closed barrier).
+	if now := time.Now(); !now.Before(s.cycleEnds[barrierID]) {
+		cycle := time.Duration(autoSec) * time.Second
+		if s.openCycle > 0 {
+			cycle = s.openCycle
+		}
+		s.cycleStarts[barrierID] = now
+		s.cycleEnds[barrierID] = now.Add(cycle)
 	}
 	s.timers[barrierID] = time.AfterFunc(time.Duration(autoSec)*time.Second, func() {
 		b, err := s.repo.GetByID(barrierID)
@@ -320,6 +344,16 @@ func (s *barrierService) OpenByOperator(barrierID uuid.UUID, reason string) erro
 		}
 	}
 	return nil
+}
+
+func (s *barrierService) OpenCycle(barrierID uuid.UUID) (time.Time, time.Duration) {
+	s.timersLock.Lock()
+	defer s.timersLock.Unlock()
+	left := time.Until(s.cycleEnds[barrierID])
+	if left <= 0 {
+		return time.Time{}, 0
+	}
+	return s.cycleStarts[barrierID], left
 }
 
 func (s *barrierService) OpenForLane(branchID uuid.UUID, direction domain.DirectionType, barrierID *uuid.UUID, reason string) error {
