@@ -179,13 +179,14 @@ func (s *anprService) resolveExitPlate(plate string, branch *domain.Branch, cam 
 }
 
 // reviveWindow: how long after the stale sweep cancelled a session its car
-// can still be read at an exit and billed for the whole stay.
+// is still recognised at an exit.
 const reviveWindow = 30 * 24 * time.Hour
 
 // activeOrRevived is FindActiveByPlate, except that a session the stale sweep
-// cancelled (its car stayed longer than STALE_SESSION_HOURS) is reopened when
-// the car turns up at an exit: the stay is billed and the barrier works as
-// usual instead of "entry not recorded".
+// cancelled (open longer than STALE_SESSION_HOURS) is reopened when the car
+// turns up at an exit, so the exit is recorded on it instead of "entry not
+// recorded". It is not billed: handleExit lets a session that old out free
+// (business rule 2026-12-10).
 func (s *anprService) activeOrRevived(plate string) (*domain.ParkingSession, error) {
 	ses, err := s.repos.ParkingSession.FindActiveByPlate(plate)
 	if !errors.Is(err, gorm.ErrRecordNotFound) {

@@ -58,9 +58,11 @@ type Config struct {
 	// online / offline.
 	DeviceCheckSeconds  int
 	PaymentQRTTLMinutes int // how long a generated QR stays payable
-	// StaleSessionHours: a session still ACTIVE this long after entry is
-	// cancelled automatically (its exit was never recorded: misread, let out
-	// by hand, or a bogus entry read). 0 turns it off.
+	// StaleSessionHours: a session still ACTIVE this long after entry is one
+	// whose exit was never recorded (misread, let out by hand, a bogus entry
+	// read). Business rule 2026-12-10: 6 hours — a sweep cancels it, its car
+	// is let out free at the exit, and read at an entry it starts a new
+	// session. 0 turns it all off.
 	StaleSessionHours int
 	// ExitOpenUnknown: an exit read of a real Uzbek plate with no session is
 	// let out free (a closed record is written) instead of the "entry not
@@ -139,7 +141,7 @@ func LoadConfig() *Config {
 		DeviceCheckSeconds:    getEnvAsInt("DEVICE_CHECK_SECONDS", 30),
 		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
 		PaymentPollSeconds:    getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
-		StaleSessionHours:     getEnvAsInt("STALE_SESSION_HOURS", 24),
+		StaleSessionHours:     getEnvAsInt("STALE_SESSION_HOURS", 6),
 		ExitOpenUnknown:       getEnv("EXIT_OPEN_UNKNOWN", "true") != "false",
 
 		MunisMode:        getEnv("MUNIS_MODE", ""),

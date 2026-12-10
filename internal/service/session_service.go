@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,8 @@ type sessionService struct {
 	barrierSvc BarrierService
 	hub        *WebSocketHub
 	display    *DisplayService // nil in tests that don't need lane monitors
+	// staleAfter: STALE_SESSION_HOURS as given to RunStaleSweep (0 = off).
+	staleAfter atomic.Int64
 }
 
 func NewSessionService(
@@ -121,6 +124,11 @@ func (s *sessionService) RecalculateFee(sessionID uuid.UUID) (*domain.ParkingSes
 	}
 
 	calc := s.tariffSvc.CalculateFee(session.Tariff, session.Client, durationMin)
+	// Left open longer than STALE_SESSION_HOURS: the exit lets the car out
+	// free (handleExit), so the panel must not quote the tariff either.
+	if age := time.Duration(s.staleAfter.Load()); age > 0 && session.Status == domain.SessionActive && now.Sub(session.EntryTime) > age {
+		calc = FeeCalculationResult{}
+	}
 	session.DurationMin = durationMin
 	session.CalculatedFee = calc.CalculatedFee
 	session.DiscountAmount = calc.DiscountAmount
@@ -174,9 +182,11 @@ func (s *sessionService) withdrawQROf(session *domain.ParkingSession) {
 // completed session would count as revenue in the reports.
 //
 // A session whose car is at an exit right now is left alone: it was read at an
-// exit within the last hour, has a PENDING QR, or is on a lane monitor. A car
-// that really stayed longer (a weekend) is not stranded: its exit read reopens
-// the cancelled session (anprService.activeOrRevived) and the stay is billed.
+// exit within the last hour, has a PENDING QR, or is on a lane monitor. Its
+// car is let out free whenever it turns up (business rule 2026-12-10): the
+// exit read reopens the cancelled session to record the exit on it
+// (anprService.activeOrRevived), and handleExit charges nothing for a session
+// that old. Read at an entry instead, it starts a new session (handleEntry).
 
 const staleSweepBatch = 500
 
@@ -225,6 +235,7 @@ func (s *sessionService) CancelStale(maxAge time.Duration) (int, error) {
 }
 
 func (s *sessionService) RunStaleSweep(ctx context.Context, maxAge, every time.Duration) {
+	s.staleAfter.Store(int64(maxAge))
 	if maxAge <= 0 || every <= 0 {
 		return
 	}

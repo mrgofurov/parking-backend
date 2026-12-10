@@ -214,6 +214,12 @@ func (s *anprService) isDuplicate(key string, now time.Time) bool {
 	return false
 }
 
+// staleSession: ses has been open longer than STALE_SESSION_HOURS at `at` —
+// its exit was never recorded (session_service.go, CancelStale).
+func (s *anprService) staleSession(ses *domain.ParkingSession, at time.Time) bool {
+	return s.cfg.StaleSessionHours > 0 && at.Sub(ses.EntryTime) > time.Duration(s.cfg.StaleSessionHours)*time.Hour
+}
+
 // laneOpenCycle: the current open cycle of the barrier of cam's lane (left 0
 // = none, or unknown).
 func (s *anprService) laneOpenCycle(cam *domain.Camera) (started time.Time, left time.Duration) {
@@ -518,6 +524,23 @@ func (s *anprService) handleEntry(
 	// Already inside according to the system (exit was missed): let it in and
 	// keep the original session so the stay is still billed.
 	active, _ := s.repos.ParkingSession.FindActiveByPlate(plate)
+	// Business rule 2026-12-10: a session left open longer than
+	// STALE_SESSION_HOURS is one whose exit was never recorded, not a stay.
+	// The car left and came back: the old session is cancelled and a new one
+	// starts, so the car is billed from today, not from the day before.
+	if active != nil && s.staleSession(active, entryTime) {
+		note := fmt.Sprintf(" [Avtomatik bekor qilindi: %d soatdan ortiq faol qoldi, qayta kirdi — chiqishi qayd etilmagan]", s.cfg.StaleSessionHours)
+		now := time.Now()
+		// No exit-read guard as in the sweep: the car is at the entry, not
+		// standing at an exit.
+		if ok, err := s.repos.ParkingSession.CancelStaleIfActive(active.ID, note, now, now.Add(time.Second)); err != nil {
+			return nil, err
+		} else if ok {
+			log.Printf("[ANPR] %s: eski sessiya %s (kirish %s) bekor qilindi — qayta kirdi, yangi sessiya ochiladi\n",
+				plate, active.SessionCode, active.EntryTime.Format("2006-01-02 15:04"))
+			active = nil
+		}
+	}
 	if active != nil {
 		s.noteEntryReadAgain(active.ID)
 		if s.withinReopenGuard(&active.EntryTime) {
@@ -675,6 +698,34 @@ func (s *anprService) handleExit(
 	session.FinalFee = calc.FinalFee
 	if pending != nil {
 		session.FinalFee = pending.Amount
+	}
+	// Business rule 2026-12-10 (a client was charged 60 000 for a session
+	// left open since the day before): a session older than
+	// STALE_SESSION_HOURS is one whose exit was never recorded — the car is
+	// let out free, whether the sweep has cancelled it yet or not. A QR
+	// already shown keeps its amount.
+	if pending == nil && s.staleSession(session, exitTime) {
+		// A QR that expired unpaid gets its last Munis check first (as
+		// RequestForSession would before replacing it): money paid at the
+		// last second must find the session open.
+		if old, err := s.repos.PaymentRequest.GetPendingBySession(session.ID); err == nil && old != nil {
+			if checked, _ := s.qrSvc.Check(old.ID); checked != nil && checked.Status == domain.PaymentRequestPaid {
+				return s.exitAlreadyClosed(plate, l, session)
+			}
+			if ok, err := s.repos.PaymentRequest.MarkStatus(old.ID, domain.PaymentRequestPending, domain.PaymentRequestExpired); err != nil {
+				return nil, err
+			} else if !ok {
+				if cur, err := s.repos.PaymentRequest.GetByID(old.ID); err == nil && cur.Status == domain.PaymentRequestPaid {
+					return s.exitAlreadyClosed(plate, l, session)
+				}
+			}
+		}
+		log.Printf("[ANPR] %s: sessiya %d soatdan ortiq faol qolgan (kirish %s) — bepul chiqariladi\n",
+			plate, s.cfg.StaleSessionHours, session.EntryTime.Format("2006-01-02 15:04"))
+		calc = FeeCalculationResult{DurationMin: durationMin,
+			Description: fmt.Sprintf("%d soatdan ortiq faol qolgan sessiya — bepul", s.cfg.StaleSessionHours)}
+		session.CalculatedFee, session.DiscountAmount, session.FinalFee = 0, 0, 0
+		session.Notes += fmt.Sprintf(" [%d soatdan ortiq faol qolgan — chiqishda bepul chiqarildi]", s.cfg.StaleSessionHours)
 	}
 	session.UpdatedAt = time.Now()
 	session.Payments = nil
