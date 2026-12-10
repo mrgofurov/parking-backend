@@ -57,7 +57,7 @@ func SetupRoutes(
 	// Handlers Init
 	h := &Handlers{
 		Auth:    handler.NewAuthHandler(repos.User, cfg),
-		ANPR:    handler.NewANPRHandler(cfg, services.ANPR, repos.Camera),
+		ANPR:    handler.NewANPRHandler(cfg, services.ANPR, repos.Camera, services.Capture),
 		Session: handler.NewSessionHandler(services.Session),
 		Client:  handler.NewClientHandler(repos.Client),
 		Tariff:  handler.NewTariffHandler(services.Tariff),
@@ -93,6 +93,7 @@ func SetupRoutes(
 	api.Get("/anpr/heartbeat", h.ANPR.Heartbeat)
 	api.Post("/anpr/lane-clear", h.ANPR.LaneClear)
 	api.Post("/anpr/entry-abandoned", h.ANPR.EntryAbandoned)
+	api.Post("/anpr/capture", h.ANPR.Capture)
 	api.Get("/anpr/capture-cameras", h.ANPR.ListCaptureCameras)
 
 	// Customer-facing lane display (gate monitor has no login)
@@ -185,6 +186,7 @@ func SetupRoutes(
 	protected.Post("/cameras", adminMW, h.Camera.CreateCamera)
 	protected.Put("/cameras/:id", adminMW, h.Camera.UpdateCamera)
 	protected.Put("/cameras/:id/lane-geometry", adminMW, h.Camera.UpdateLaneGeometry)
+	protected.Get("/captures", adminMW, h.ANPR.ListCaptures)
 	protected.Post("/cameras/:id/ping", h.Camera.PingCamera)
 	protected.Get("/cameras/:id/frame", h.Camera.Frame)
 	protected.Delete("/cameras/:id", adminMW, h.Camera.DeleteCamera)
@@ -216,6 +218,7 @@ type Services struct {
 	Display   *service.DisplayService
 	QRPayment service.QRPaymentService
 	Click     service.ClickService
+	Capture   service.CaptureService
 	Agents    *service.AgentHub
 	Devices   *service.DeviceMonitor
 	LiveView  *service.LiveView

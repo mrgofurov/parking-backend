@@ -44,6 +44,11 @@ func main() {
 	qrSvc := service.NewQRPaymentService(cfg, repos, paymentSvc, displaySvc)
 	clickSvc := service.NewClickService(cfg, repos, qrSvc)
 	anprSvc := service.NewANPRService(cfg, repos, tariffSvc, barrierSvc, qrSvc, displaySvc, wsHub)
+	// Camera captures for the admin's debugging page, kept
+	// CAPTURE_RETENTION_DAYS (cleaned up hourly).
+	captureSvc := service.NewCaptureService(cfg, repos)
+	anprSvc.SetCaptureService(captureSvc)
+	go captureSvc.RunCleanup(context.Background(), time.Hour)
 	// A manual open of an exit barrier lets the car in front through: the
 	// exit lane queue moves on.
 	barrierSvc.SetOperatorOpenListener(anprSvc.BarrierOpenedByOperator)
@@ -73,6 +78,7 @@ func main() {
 		Display:   displaySvc,
 		QRPayment: qrSvc,
 		Click:     clickSvc,
+		Capture:   captureSvc,
 		Agents:    agentHub,
 		Devices:   deviceMon,
 		LiveView:  service.NewLiveView(repos.Camera, repos.Barrier, agentHub),

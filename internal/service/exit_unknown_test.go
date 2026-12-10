@@ -93,6 +93,8 @@ func TestExitUnknownCarWaitsBehindUnpaidCar(t *testing.T) {
 func TestIsUzbekPlate(t *testing.T) {
 	for p, want := range map[string]bool{
 		"01B790MB": true, "01556JNA": true, "01H012727": true, "70T018PA": true,
+		"D123456": true, "X094238": true, "CMD0001": true, "UN1234": true, "01M025845": true, "01123AA": true,
+		"A123456": false, "UN12": false, "011234AB": false, "01123ABCD": false,
 		"CAMERA01": false, "AC18BD": false, "1K6572": false, "K667": false, "01A12BC": false,
 	} {
 		if got := isUzbekPlate(p); got != want {

@@ -153,3 +153,17 @@ func TestWSURL(t *testing.T) {
 		}
 	}
 }
+
+// A camera capture (debugging frame) is never queued: replayed later it
+// would hold up plate reads on a thin uplink.
+func TestForwarderDoesNotQueueCaptures(t *testing.T) {
+	up := &upstream{}
+	up.failing.Store(true)
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	f := newTestForwarder(t, srv.URL)
+	rec := post(t, f.Handler(), "/api/v1/anpr/capture", `{"camera_id":"cam-exit"}`)
+	if rec.Code == http.StatusOK || f.queue.Len() != 0 {
+		t.Fatalf("capture: %d, queue %d", rec.Code, f.queue.Len())
+	}
+}

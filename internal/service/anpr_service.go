@@ -33,14 +33,18 @@ type ANPREventRequest struct {
 	SnapshotURL    string               `json:"snapshot_url,omitempty"`
 	BranchID       *uuid.UUID           `json:"branch_id,omitempty"` // simulator: branch when no camera given
 	Source         string               `json:"source,omitempty"`
+	// PlateSnapshotBase64: the plate crop, kept with the read's camera
+	// capture (capture_service.go).
+	PlateSnapshotBase64 string `json:"plate_snapshot_base64,omitempty"`
 	// Resend: capture-service sends an exit car again because it still
 	// stands at the barrier after its open. Skips the debounce and the
 	// open-cycle check; the car is let out again.
 	Resend bool `json:"resend,omitempty"`
 
 	// Set by trusted callers (Hikvision handler) — never from JSON.
-	Camera        *domain.Camera `json:"-"`
-	SnapshotBytes []byte         `json:"-"`
+	Camera             *domain.Camera `json:"-"`
+	SnapshotBytes      []byte         `json:"-"`
+	PlateSnapshotBytes []byte         `json:"-"`
 }
 
 type ANPRProcessResult struct {
@@ -63,6 +67,7 @@ type ANPRProcessResult struct {
 
 type ANPRService interface {
 	ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, error)
+	SetCaptureService(c CaptureService)
 	ResolveCamera(idOrCode string) (*domain.Camera, error)
 	// LaneClear: the camera sees no car any more; a payment / "no session"
 	// screen on its monitor goes back to the home screen.
@@ -104,6 +109,8 @@ type anprService struct {
 	// sessions read at the entry again after they were opened (entry_abandon.go)
 	reentryMu sync.Mutex
 	reentered map[uuid.UUID]time.Time
+
+	captures CaptureService // nil: reads are not recorded
 }
 
 func NewANPRService(
@@ -272,7 +279,23 @@ func (s *anprService) lockPlate(plate string) func() {
 	return m.Unlock
 }
 
+// ProcessEvent handles a plate read, then stores its camera capture — after
+// the plate and lane locks are released, so the disk and database writes
+// never hold up the next car.
 func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, error) {
+	ci := &captureInfo{}
+	res, err := s.processEvent(req, ci)
+	if s.captures != nil {
+		s.captures.RecordRead(req, ci, res, err)
+	}
+	return res, err
+}
+
+// SetCaptureService: where reads are recorded for the admin's camera
+// captures page (nil = not recorded).
+func (s *anprService) SetCaptureService(c CaptureService) { s.captures = c }
+
+func (s *anprService) processEvent(req *ANPREventRequest, ci *captureInfo) (*ANPRProcessResult, error) {
 	arrived := time.Now()
 	cleanPlate := NormalizePlate(req.PlateNumber)
 	if len(cleanPlate) < 3 {
@@ -310,6 +333,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 	if direction != domain.DirectionEntry && direction != domain.DirectionExit {
 		direction = domain.DirectionEntry
 	}
+	ci.branch, ci.direction, ci.plate = branch, direction, cleanPlate
 	// Without an explicit camera, use the branch's first camera of that
 	// direction so the lane display / barrier binding still work.
 	if cam == nil {
@@ -323,6 +347,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		}
 	}
 
+	ci.cam = cam
 	var camID *uuid.UUID
 	var barrierID *uuid.UUID
 	if cam != nil {
@@ -339,6 +364,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 	}
 
 	if res := s.ignoreIfStale(req, arrived, cleanPlate, direction, camID); res != nil {
+		ci.skipFrame = true
 		return res, nil
 	}
 
@@ -349,6 +375,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 	if direction == domain.DirectionExit {
 		if p := s.resolveExitPlate(cleanPlate, branch, cam); p != cleanPlate {
 			readAs, cleanPlate = cleanPlate, p
+			ci.plate = cleanPlate
 		}
 	}
 
@@ -361,6 +388,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 	defer unlock()
 	// Again under the lock: a read that came in fresh may have waited here.
 	if res := s.ignoreIfStale(req, arrived, cleanPlate, direction, camID); res != nil {
+		ci.skipFrame = true
 		return res, nil
 	}
 
@@ -380,6 +408,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 	}
 	if !resend && s.isDuplicate(cleanPlate+":"+laneKey, time.Now()) {
 		log.Printf("[ANPR] Duplicate event ignored for %s (%s)\n", cleanPlate, direction)
+		ci.skipFrame = true
 		active, _ := s.repos.ParkingSession.FindActiveByPlate(cleanPlate)
 		return &ANPRProcessResult{Session: active, Ignored: true, CameraID: camID, Direction: direction,
 			Message: "Takroriy signal e'tiborga olinmadi (anti-duplicate)"}, nil
@@ -397,6 +426,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		}
 	}
 
+	ci.snapshotPath = snapshotPath
 	client := s.activeClient(cleanPlate)
 
 	// Exit with a monitor: one car at a time owns the lane (exit_queue.go).
@@ -406,6 +436,7 @@ func (s *anprService) ProcessEvent(req *ANPREventRequest) (*ANPRProcessResult, e
 		defer el.mu.Unlock()
 		// Waited for the lane: the car may have left meanwhile.
 		if res := s.ignoreIfStale(req, arrived, cleanPlate, direction, camID); res != nil {
+			ci.skipFrame = true
 			return res, nil
 		}
 		if q := s.enqueueIfBehind(el, cam, cleanPlate, snapshotPath); q != nil {
@@ -857,8 +888,13 @@ const (
 )
 
 // Uzbek plate formats (as capture-service's normalizer): private
-// 01A123BC, legal 01123ABC, special 01H012727.
-var uzbekPlateRe = regexp.MustCompile(`^\d{2}([A-Z]\d{3}[A-Z]{2}|\d{3}[A-Z]{3}|[A-Z]{1,2}\d{4,6})$`)
+// 01A123BC, legal 01123ABC, special 01H012727, two-row (motorcycle /
+// trailer, region + number + letters) 01123AA; without a region: diplomatic
+// D/T/X 000000, CMD 0000, UN 0000.
+// The two-row form is the motorcycle plate only (3 digits + 2 letters): a
+// wider "digits then letters" shape also matches a one-row plate read
+// without its last letter, which must not be let out free as unknown.
+var uzbekPlateRe = regexp.MustCompile(`^(\d{2}([A-Z]\d{3}[A-Z]{2}|\d{3}[A-Z]{3}|[A-Z]{1,2}\d{4,6}|\d{3}[A-Z]{2})|[DTX]\d{6}|CMD\d{4}|UN\d{4})$`)
 
 func isUzbekPlate(p string) bool { return uzbekPlateRe.MatchString(p) }
 

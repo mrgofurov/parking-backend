@@ -112,7 +112,9 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request) {
 		err = fmt.Errorf("backend HTTP %d", resp.StatusCode)
 	}
 
-	if r.Method != http.MethodPost {
+	// A debugging frame (camera captures page) is not worth a place in the
+	// queue: replayed later it would hold up plate reads on a thin uplink.
+	if r.Method != http.MethodPost || strings.HasPrefix(r.URL.Path, "/api/v1/anpr/capture") {
 		http.Error(w, "backend bilan aloqa yo'q", http.StatusBadGateway)
 		return
 	}

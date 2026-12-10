@@ -64,6 +64,12 @@ type Config struct {
 	// is let out free at the exit, and read at an entry it starts a new
 	// session. 0 turns it all off.
 	StaleSessionHours int
+	// CaptureRetentionDays: camera captures (admin debugging page) are kept
+	// this many days with the files they own; 0 keeps them for good.
+	CaptureRetentionDays int
+	// CaptureDailyLimit: unread-car captures stored per camera per day (a
+	// camera that sees parked cars all day must not fill the disk); 0 = no cap.
+	CaptureDailyLimit int
 	// ExitOpenUnknown: an exit read of a real Uzbek plate with no session is
 	// let out free (a closed record is written) instead of the "entry not
 	// recorded" screen. Business rule since 2026-12-08: cars must not wait.
@@ -142,6 +148,8 @@ func LoadConfig() *Config {
 		PaymentQRTTLMinutes:   getEnvAsInt("PAYMENT_QR_TTL_MINUTES", 15),
 		PaymentPollSeconds:    getEnvAsInt("PAYMENT_POLL_SECONDS", 3),
 		StaleSessionHours:     getEnvAsInt("STALE_SESSION_HOURS", 6),
+		CaptureRetentionDays:  getEnvAsInt("CAPTURE_RETENTION_DAYS", 7),
+		CaptureDailyLimit:     getEnvAsInt("CAPTURE_DAILY_LIMIT", 500),
 		ExitOpenUnknown:       getEnv("EXIT_OPEN_UNKNOWN", "true") != "false",
 
 		MunisMode:        getEnv("MUNIS_MODE", ""),

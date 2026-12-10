@@ -45,6 +45,7 @@ func InitDatabase(cfg *config.Config) (*gorm.DB, error) {
 		&domain.PaymentRequest{},
 		&domain.ClickTransaction{},
 		&domain.AuditLog{},
+		&domain.CameraCapture{},
 	)
 	if err != nil {
 		return nil, err

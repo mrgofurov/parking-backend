@@ -3,6 +3,7 @@ package handler
 import (
 	"crypto/subtle"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,13 +18,15 @@ import (
 )
 
 type ANPRHandler struct {
-	cfg     *config.Config
-	anprSvc service.ANPRService
-	camRepo repository.CameraRepository
+	cfg        *config.Config
+	anprSvc    service.ANPRService
+	camRepo    repository.CameraRepository
+	captureSvc service.CaptureService
 }
 
-func NewANPRHandler(cfg *config.Config, anprSvc service.ANPRService, camRepo repository.CameraRepository) *ANPRHandler {
-	return &ANPRHandler{cfg: cfg, anprSvc: anprSvc, camRepo: camRepo}
+func NewANPRHandler(cfg *config.Config, anprSvc service.ANPRService, camRepo repository.CameraRepository,
+	captureSvc service.CaptureService) *ANPRHandler {
+	return &ANPRHandler{cfg: cfg, anprSvc: anprSvc, camRepo: camRepo, captureSvc: captureSvc}
 }
 
 // tokenOK checks the optional shared webhook token (?token=, X-ANPR-Token or
@@ -109,11 +112,12 @@ func (h *ANPRHandler) HikvisionEvent(c *fiber.Ctx) error {
 		snapshot = evt.PlateImage
 	}
 	req := &service.ANPREventRequest{
-		PlateNumber:   evt.Plate,
-		Confidence:    evt.Confidence,
-		Camera:        cam,
-		SnapshotBytes: snapshot,
-		Source:        "hikvision",
+		PlateNumber:        evt.Plate,
+		Confidence:         evt.Confidence,
+		Camera:             cam,
+		SnapshotBytes:      snapshot,
+		PlateSnapshotBytes: evt.PlateImage,
+		Source:             "hikvision",
 	}
 	res, err := h.anprSvc.ProcessEvent(req)
 	if err != nil {
@@ -260,4 +264,70 @@ func (h *ANPRHandler) EntryAbandoned(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusInternalServerError, err.Error())
 	}
 	return response.Success(c, res, "")
+}
+
+// Capture: POST /api/v1/anpr/capture — capture-service saw a car it could not
+// read (camera captures page). Always 2xx once authorised: the device-agent
+// replays its offline queue in order and stops at the first failure, so a
+// debugging frame must never block plate reads queued behind it. Refused
+// without ANPR_WEBHOOK_TOKEN: open, it would let anyone fill the disk.
+func (h *ANPRHandler) Capture(c *fiber.Ctx) error {
+	if h.cfg.ANPRWebhookToken == "" {
+		return response.Error(c, fiber.StatusForbidden, "ANPR_WEBHOOK_TOKEN sozlanmagan")
+	}
+	if !h.tokenOK(c) {
+		return response.Error(c, fiber.StatusUnauthorized, "ANPR token noto'g'ri")
+	}
+	var req service.UnreadCaptureRequest
+	if err := c.BodyParser(&req); err != nil {
+		return response.Success(c, fiber.Map{"stored": false}, "so'rov formati noto'g'ri")
+	}
+	if h.captureSvc == nil {
+		return response.Success(c, fiber.Map{"stored": false}, "")
+	}
+	got, err := h.captureSvc.RecordUnread(req)
+	if err != nil {
+		log.Printf("[Capture] %s: o'qilmagan mashina yozilmadi: %v\n", req.CameraID, err)
+	}
+	return response.Success(c, fiber.Map{"stored": got != nil}, "")
+}
+
+// ListCaptures: GET /api/v1/captures — the admin's camera captures page.
+func (h *ANPRHandler) ListCaptures(c *fiber.Ctx) error {
+	if h.captureSvc == nil {
+		return response.Success(c, fiber.Map{"items": []domain.CameraCapture{}, "total": 0, "page": 1, "limit": 50})
+	}
+	page, _ := strconv.Atoi(c.Query("page", "1"))
+	limit, _ := strconv.Atoi(c.Query("limit", "50"))
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	if page < 1 {
+		page = 1
+	}
+	start, end, err := parseEntryDateRange(c.Query("from"), c.Query("to"), time.Local)
+	if err != nil {
+		return response.Error(c, fiber.StatusBadRequest, err.Error())
+	}
+	f := repository.CaptureFilter{Plate: c.Query("plate"), StartDate: start, EndDate: end, Page: page, Limit: limit}
+	if v := c.Query("camera_id"); v != "" {
+		id, err := uuid.Parse(v)
+		if err != nil {
+			return response.Error(c, fiber.StatusBadRequest, "camera_id noto'g'ri")
+		}
+		f.CameraID = &id
+	}
+	switch c.Query("read") {
+	case "true":
+		t := true
+		f.Read = &t
+	case "false":
+		v := false
+		f.Read = &v
+	}
+	items, total, err := h.captureSvc.List(f)
+	if err != nil {
+		return response.Error(c, fiber.StatusInternalServerError, err.Error())
+	}
+	return response.Success(c, fiber.Map{"items": items, "total": total, "page": page, "limit": limit})
 }

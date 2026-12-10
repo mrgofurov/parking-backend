@@ -23,6 +23,7 @@ type RepositoryContainer struct {
 	PaymentRequest PaymentRequestRepository
 	ClickTx        ClickTransactionRepository
 	AuditLog       AuditLogRepository
+	Capture        CaptureRepository
 }
 
 func NewRepositoryContainer(db *gorm.DB) *RepositoryContainer {
@@ -39,6 +40,7 @@ func NewRepositoryContainer(db *gorm.DB) *RepositoryContainer {
 		PaymentRequest: NewPaymentRequestRepository(db),
 		ClickTx:        NewClickTransactionRepository(db),
 		AuditLog:       NewAuditLogRepository(db),
+		Capture:        NewCaptureRepository(db),
 	}
 }
 
